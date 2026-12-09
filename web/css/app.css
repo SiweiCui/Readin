@@ -234,7 +234,13 @@ body.no-comments .anno { display: none; }
   border: 1px solid var(--rule); border-radius: 14px;
   box-shadow: 0 8px 28px rgba(0,0,0,.22);
 }
-.selbar { display: flex; align-items: center; gap: 6px; padding: 6px 8px; }
+.selbar {
+  display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+  /* 钉在屏幕底部，不跟着选区走：系统自己的复制菜单就出现在选区上方，
+     工具条放那儿会被它盖住（菜单是 Android 框架画的浮层，z-index 拦不住） */
+  left: 50%; bottom: calc(18px + var(--safe-bottom)); transform: translateX(-50%);
+  max-width: calc(100vw - 16px);
+}
 .selbar .sep { width: 1px; height: 20px; background: var(--rule); margin: 0 2px; }
 .dot { width: 26px; height: 26px; border-radius: 50%; border: 2px solid transparent; flex: none; }
 .dot.d-y { background: #ffd60a; }

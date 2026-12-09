@@ -558,7 +558,6 @@ function selInfo() {
     start: Math.min(a, b),
     end: Math.max(a, b),
     text: txt,
-    rect: r.getBoundingClientRect(),
   };
 }
 
@@ -572,16 +571,9 @@ function showSelBar(info) {
   const bar = $('#selBar');
   S.sel = info;
   bar.querySelectorAll('.dot').forEach((d) => d.classList.toggle('on', d.dataset.color === S.selColor));
+  // 位置由 CSS 钉在屏幕底部，不跟着选区走：系统自己的复制菜单就在选区上方，
+  // 工具条放那儿会被它盖住（z-index 拦不住，菜单是 Android 框架画的浮层）
   bar.classList.remove('hidden');
-  const r = info.rect;
-  const bw = bar.offsetWidth;
-  const bh = bar.offsetHeight;
-  let left = r.left + r.width / 2 - bw / 2;
-  left = Math.max(8, Math.min(window.innerWidth - bw - 8, left));
-  let top = r.top - bh - 10;
-  if (top < 8) top = Math.min(window.innerHeight - bh - 8, r.bottom + 10);
-  bar.style.left = Math.round(left) + 'px';
-  bar.style.top = Math.round(top) + 'px';
 }
 
 function updateSel() {

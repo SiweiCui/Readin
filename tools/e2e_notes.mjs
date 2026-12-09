@@ -118,6 +118,9 @@ await page.waitForTimeout(500);
 // ---------------------------------------------------------------- 1. 高亮
 const s1 = await select(1, 0, 8);
 ok('选中文字后弹出工具条', s1 && s1.barShown, JSON.stringify(s1 && s1.sel));
+// 工具条钉在屏幕底部：系统自己的复制菜单在选区上方，放那儿会被盖住
+const vh = await page.evaluate(() => window.innerHeight);
+ok('工具条在屏幕底部', s1 && s1.top > vh * 0.7, `top=${s1 && s1.top} / 屏高 ${vh}`);
 await page.screenshot({ path: path.join(shotDir, `${tag}-1-selbar.png`) });
 
 await page.click('#selBar .dot.d-g');
