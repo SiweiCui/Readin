@@ -137,6 +137,12 @@ const dual = (png) =>
         '<div class="note" style="margin-top:210pt">Note: every measurement in this guide was taken at low water.</div>',
         '<div class="note" style="margin-top:210pt">注：本指南里的所有数据都在低潮时测得。</div>',
       ),
+      // 一段带长校验值的正文：这种没有空格的长串在 App 里不会断行，会把整页撑宽，
+      // 往右滑出一片空白。e2e_features 靠这一段挡住「正文能横向滚动」这个回归。
+      row(
+        '<div class="p" style="margin-top:12pt">Every number in this guide comes from one archived data set, kept under the checksum sha256:8f3a2c91d4e7b06a5c2f9d8e1b4a7c3095d2e6f1a8c4b7d0e3f6a9c2b5d8e1f4a. A file with a different checksum is not the same data.</div>',
+        '<div class="p" style="margin-top:12pt">本指南里的所有数据都出自同一份存档数据集，校验值是 sha256:8f3a2c91d4e7b06a5c2f9d8e1b4a7c3095d2e6f1a8c4b7d0e3f6a9c2b5d8e1f4a。校验值不一样的文件，就不是这份数据。</div>',
+      ),
     ]),
   ].join(''));
 
@@ -245,6 +251,19 @@ const png = await tab.evaluate(drawFigure);
 fs.mkdirSync(outDir, { recursive: true });
 for (const f of FIXTURES) {
   await tab.setContent(f.html(png), { waitUntil: 'load' });
+  // 内容超出页面会被 .page 的 overflow:hidden 悄悄裁掉；伸进底下 10% 的行会被解析器
+  // 当页眉页脚丢掉。两种都是生成完才发现不了，所以排版时就量一遍。
+  const fill = await tab.evaluate(() =>
+    [...document.querySelectorAll('.page')].map((p) => {
+      const pr = p.getBoundingClientRect();
+      const last = p.lastElementChild;
+      return { h: Math.round(pr.height), fill: Math.round((last ? last.getBoundingClientRect().bottom : pr.top) - pr.top) };
+    }),
+  );
+  const bad = fill.map((x, i) => ({ ...x, i: i + 1 })).filter((x) => x.fill > x.h * 0.9);
+  if (bad.length) {
+    console.log(`  ⚠ ${f.name}：${bad.map((b) => `第 ${b.i} 页内容到 ${b.fill}/${b.h}px`).join('，')}，伸进了底下 10%`);
+  }
   const out = path.join(outDir, f.name);
   await tab.pdf({
     path: out,
@@ -252,6 +271,6 @@ for (const f of FIXTURES) {
     preferCSSPageSize: true,
     margin: { top: 0, right: 0, bottom: 0, left: 0 },
   });
-  console.log('wrote', path.relative(ROOT, out), fs.statSync(out).size, 'bytes');
+  console.log('wrote', path.relative(ROOT, out), fs.statSync(out).size, 'bytes', fill.map((x) => `${x.fill}/${x.h}`).join(' '));
 }
 await browser.close();

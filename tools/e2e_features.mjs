@@ -73,6 +73,13 @@ const info = await page.evaluate(() => ({
 console.log('info:', JSON.stringify(info));
 await page.screenshot({ path: path.join(shotDir, `${tag}-1-scroll.png`) });
 
+// 滚动模式下正文不该能横向滚动：长链接之类没有空格的长串会把整页撑宽，往右滑出一片空白
+const hs = await page.evaluate(() => {
+  const c = document.querySelector('#content');
+  return { scrollW: c.scrollWidth, clientW: c.clientWidth, overflowX: getComputedStyle(c).overflowX };
+});
+console.log('横向溢出:', JSON.stringify(hs), hs.scrollW <= hs.clientW + 1 ? 'OK' : 'FAIL');
+
 // ---- 切到翻页模式
 await page.click('#btnMenu');
 await page.waitForTimeout(200);
