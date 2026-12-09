@@ -1,0 +1,98 @@
+# AGENTS.md
+
+给后来接手这个仓库的 AI / 开发者看的：项目是什么、代码在哪、动它之前要知道什么。
+README.md 是作者写给用户看的，这里不重复。
+
+## 这是什么
+
+Readin 把 pdf2zh / BabelDOC 生成的「双语对照」PDF（以及普通单语 PDF）在本地转成
+手机上的电子书界面：解析段落、章节、插图、表格、公式，支持高亮和评论。文件不上传，
+解析和存储都在设备本地。
+
+- 公开仓库：<https://github.com/SiweiCui/Readin>
+- 形态：一套纯静态 Web（`web/`）+ 一个 Android WebView 壳（`android/`）
+- 壳里页面从 `https://appassets.androidplatform.net/` 提供——这是 Android 留给本地
+  资源的保留域名，永远不联网，但让页面处在安全上下文里，Worker / fetch / IndexedDB
+  都能正常工作；PDF 从 `/__pdf__` 流式读进来，不做 base64
+
+## 目录
+
+```
+web/                浏览器端源码，也是安卓 assets 的来源
+  index.html        书架 / 阅读器 / 抽屉 / 弹层
+  css/app.css       全部样式。主题、字号、字体、行距都是 CSS 变量 + body[data-*]
+  js/app.js         界面与交互：渲染块、目录、设置、高亮评论、翻页、图片查看器
+  js/convert.js     解析器：PDF → blocks（版面、配对、段落、章节、图表公式）
+  js/pdfview.js     pdf.js 封装：打开 PDF、整页渲染、局部裁剪
+  js/db.js          IndexedDB：books / content / images / notes
+  vendor/           产物，build_web.sh 生成，不入库
+tools/
+  make_fixtures.mjs 生成端到端用的样本 PDF（Chromium 打印）
+  fixtures/         入库的样本：dual.compare.pdf / mono-zh.pdf / mono-en.pdf
+  e2e_*.mjs         端到端检查
+  chk_boxes.mjs     乱码方框检查（私用区字符、替换字符）
+  convert_cli.mjs   在 node 里跑解析器，对着基准数据验证用
+  package.json      esbuild / pdfjs-dist / playwright-core
+android/            Gradle 壳：MainActivity.java（WebView + 本地资源服务器 + 选文件 + JS 桥）
+build_web.sh        打包 web → web/vendor/ 和 android/app/src/main/assets/web/
+build_apk.sh        发版：打包 web → 端到端 → 构建签名 APK → 归档 → 自检
+```
+
+## 解析器怎么认书（`web/js/convert.js`）
+
+改解析器或者改样本之前先看这一节，阈值都在文件顶部的 `CFG` 里。
+
+- **版面**（`detectLayout`）：页宽高比 ≥ 1.25 才可能是双语；在中间 30%–70% 的范围里找
+  文字中心之间最大的空隙，空隙 ≥ 30pt、左右各 ≥ 15 个文字项才算两栏，中缝夹到
+  45%–55% 页宽。认不出来就是单语。
+- **单语的语言**（`convertPdf`）：数中文字符和拉丁字符，谁多算谁。
+- **段落**（`buildParagraphs`）：行距 > 1.35 × 局部行距、且上一行没排满就断段；
+  字号跳变超过 1pt、遇到项目符号也断。
+- **左右配对**：两栏段落的 y 起点差 < 12pt，宽高差 < 14pt。
+- **表格**（`tableRegions`）：横线要够宽（≥ 0.45 栏宽）且细，竖线要够高（≥ 18pt）且细，
+  填充块 ≥ 8×8pt；聚成宽 ≥ 0.6 栏宽、高 ≥ 40pt、至少 4 个元素才算一张表。
+- **公式**（`formulaRegions`）：数学字符密集、数学字体名、短行、上下留白的带等号 ASCII 行。
+- 落在图 / 表 / 公式区域里的行不进正文流，改为按 `cropScale` / `formulaScale` 裁剪成图。
+- **页眉页脚**（`detectBands`）：出现在一半以上页面、且落在页面顶 / 底 10% 的行会被丢掉。
+
+## 开发要领
+
+1. **克隆下来先装依赖**：`cd tools && npm install`，再 `./build_web.sh`。`web/vendor/` 和
+   `android/app/src/main/assets/web/` 都是产物，不入库。
+2. **仓库在网络盘（FUSE）上**：aapt2 读 `.flat` 会失败，所以 Android 构建必须在本地盘做。
+   `build_apk.sh` 用 `WORK=${WORK:-/tmp/readin-android}` 拷过去再构建，别绕开它。
+3. **发版先改版本号**：改 `android/app/build.gradle` 的 `versionCode`（+1）和
+   `versionName`，再跑 `./build_apk.sh`。产物按版本号归档，旧版本留着可以回退；
+   不改版本号直接重跑会把上一版**覆盖**掉。
+4. **签名**：`android/.signing/debug.keystore` 不入库，但决定能不能覆盖安装。换 key 之后
+   手机上已有的 Readin 只能卸载重装，书架和批注会跟着没。脚本每次都会核对新包和上一版
+   是不是同一个证书，不一致就停下。
+5. **端到端脚本不会以非零退出**：它们只打 `OK` / `FAIL` 和 `errors: none`，`build_apk.sh`
+   的 `run()` 是靠 grep 输出判定的。新加断言要打出 `FAIL` 字样才拦得住发版。
+6. **样本 PDF 是入库的，构建时不会重新生成**：Chromium 每次打印都带创建时间，字节不
+   一样，每次构建现生成会让工作区永远是脏的。改了 `make_fixtures.mjs` 的内容要手动跑
+   `node tools/make_fixtures.mjs`，把新 PDF 一起提交。脚本排版时会量每一页的内容到哪儿，
+   超出页面（会被 `overflow:hidden` 悄悄裁掉）或伸进底下 10%（会被解析器当页眉页脚丢掉）
+   就报警。
+7. **拿真书过一遍**：`PDF=/path/to/book.pdf ./build_apk.sh`。
+8. **提交信息**：`type(scope): description`，type 和 scope 用英文，正文用中文，结尾加
+   `Co-Authored-By: Claude Code <noreply@anthropic.com>`。
+9. **README.md 的文字是作者自己写的**，不要改。
+10. **Chromium 路径写死在 e2e 脚本里**（`/root/.cache/ms-playwright/chromium-1248/...`），
+    换机器要改。`playwright-core` 从 `tools/node_modules` 解析，所以这些脚本要放在
+    `tools/` 下跑。
+11. **真机未验证**：这台机器没有模拟器，Android 侧只能靠 `e2e_android.mjs` 模拟壳的行为。
+
+## 已知的坑
+
+- **选字走的是系统原生选字**（`.content` 上有 `user-select: text`）。Android 框架会在选区
+  上方画自己的复制菜单，那是盖在 WebView 之上的浮层，z-index 拦不住。所以高亮工具条
+  `#selBar` 钉在屏幕底部，不跟着选区走。想彻底去掉系统菜单得在壳里设
+  `setCustomSelectionActionModeCallback`（会连评论输入框里的复制粘贴一起干掉，要单独放行）。
+- **正文里没有空格的长串不会断行**，会把整页撑宽、往右滑出一片空白。CSS 里用
+  `overflow-wrap: anywhere` 加 `#content { overflow-x: hidden }` 挡住，`e2e_features.mjs`
+  有对应断言，样本里也专门放了一段 72 字符的校验值。
+- **翻页模式**把正文排成多列：`column-width` = 内容区宽度，栏间距 = 左右内边距之和，
+  `scrollLeft = 页码 × 栏宽` 翻页。块被栏边界劈开时会出现一页几乎全空。
+- `convert_cli.mjs --page` 碰到公式块会崩（公式块的 `b.en` 是 undefined），那个 CLI 只适合
+  看文本块，要看公式得直接 dump 整本的 JSON。
