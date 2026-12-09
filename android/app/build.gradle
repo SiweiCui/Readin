@@ -10,8 +10,19 @@ android {
         applicationId 'com.readin.app'
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        // 每出一个版本：versionCode +1，versionName 改成新版本号，然后跑 ./build_apk.sh
+        versionCode 2
+        versionName '1.0.0'
+    }
+
+    signingConfigs {
+        getByName('debug') {
+            // 这份 keystore 不入库，但它决定「能不能覆盖安装」：换一份 key 之后，
+            // 手机上已有的 Readin 必须卸载重装，书架和批注会跟着没。
+            // 没有这个文件时用 Gradle 默认的 debug key（本机 ~/.android/debug.keystore）。
+            def persistent = rootProject.file('.signing/debug.keystore')
+            if (persistent.isFile()) storeFile = persistent
+        }
     }
 
     buildTypes {
@@ -19,7 +30,10 @@ android {
             minifyEnabled false
         }
         release {
+            // 壳里只有两个类、没有任何第三方依赖，dex 才 1 KB；R8 省不下什么，
+            // 却多一个只有真机才能发现的坑（@JavascriptInterface 被裁掉），所以不开。
             minifyEnabled false
+            signingConfig signingConfigs.getByName('debug')
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }

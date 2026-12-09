@@ -7,7 +7,7 @@ android/app/src/main/assets/web/
 
 # 安装包 / 压缩包（要发的话走 GitHub Releases）
 *.apk
-readin-web.zip
+readin-web*.zip*
 
 # Gradle 构建产物
 android/.gradle/
@@ -16,5 +16,10 @@ android/app/build/
 
 # 本机路径（换机器时用 ANDROID_HOME，或自己建一个）
 android/local.properties
+
+# 签名密钥（不入库；换一份 key 之后手机上只能卸载重装，书架和批注会丢）
+android/.signing/
+*.keystore
+*.jks
 
 .DS_Store

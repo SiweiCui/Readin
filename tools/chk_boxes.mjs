@@ -4,8 +4,9 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-const WEB = '/mnt/shared-storage-user/cuisiwei/Readin/web';
+const WEB = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
 const pdfPath = process.argv[2];
 const MIME = { '.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.bcmap':'application/octet-stream','.pfb':'application/octet-stream','.ttf':'font/ttf' };
 const server = http.createServer((req,res)=>{
