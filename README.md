@@ -100,7 +100,6 @@ cd tools && npm install && cd ..   # 第一次要装依赖（esbuild / pdfjs-dis
 ```bash
 node tools/e2e_android.mjs <pdf>   # 模拟安卓壳的完整流程（无头 Chromium）
 node tools/e2e_desktop.mjs <pdf>   # 电脑端流程：文件选择器 + 键盘翻页 + 滚轮缩放
-node tools/e2e.mjs <pdf>           # 浏览器里的完整流程 + 截图
 node tools/e2e_features.mjs <pdf>  # 翻页模式 / 单语书 / 公式块
 node tools/e2e_notes.mjs <pdf>     # 高亮 / 评论 / 隐藏评论 / 批注列表 / 重开保持
 node tools/chk_boxes.mjs <pdf>     # 扫描渲染后的正文里有没有私用区 / 替换字符（乱码方框）

@@ -167,23 +167,6 @@ ok('再打开：评论又回来了', st.annoVisible && st.annos === 1);
 // ---------------------------------------------------------------- 4. 点高亮 → 气泡
 await page.locator('#content mark.hl').first().scrollIntoViewIfNeeded();
 await page.waitForTimeout(200);
-const diag = await page.evaluate(() => {
-  const m = document.querySelector('#content mark.hl');
-  const r = m.getBoundingClientRect();
-  const cx = r.x + r.width / 2;
-  const cy = r.y + r.height / 2;
-  const top = document.elementFromPoint(cx, cy);
-  const sel = window.getSelection();
-  return {
-    rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
-    topTag: top && top.tagName,
-    topCls: top && top.className,
-    selCollapsed: sel.isCollapsed,
-    selText: sel.toString().slice(0, 40),
-    scrollTop: Math.round(document.querySelector('#content').scrollTop),
-  };
-});
-console.log('diag:', JSON.stringify(diag));
 const mb = await page.locator('#content mark.hl').first().boundingBox();
 await page.mouse.click(mb.x + mb.width / 2, mb.y + mb.height / 2);
 await page.waitForTimeout(300);

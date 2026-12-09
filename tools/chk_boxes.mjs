@@ -1,3 +1,6 @@
+// 乱码方框检查：把 PDF 转出来，扫一遍渲染后的正文里有没有私用区字符（U+E000–U+F8FF 等）
+// 或替换字符（U+FFFD）。这两类字符系统字体里没有，显示出来就是方框。
+// 用法: node chk_boxes.mjs <pdf>
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
