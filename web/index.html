@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<title>Readin</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+
+<!-- ============ 书架 ============ -->
+<section id="shelf" class="view">
+  <header class="shelf-top">
+    <h1>书架</h1>
+    <button id="btnImport" class="btn-primary">导入 PDF</button>
+  </header>
+  <div id="bookList" class="book-list"></div>
+  <div id="shelfEmpty" class="empty">
+    <div class="empty-icon">📖</div>
+    <p>还没有书</p>
+    <p class="hint">导入 pdf2zh 生成的双语对照 PDF，会自动转成适合手机阅读的电子书</p>
+  </div>
+</section>
+
+<!-- ============ 阅读器 ============ -->
+<section id="reader" class="view hidden">
+  <header id="topbar">
+    <button id="btnBack" class="icon-btn" aria-label="返回">‹</button>
+    <div class="top-titles">
+      <div id="chapTitle" class="chap-title"></div>
+      <div id="bookTitle" class="book-title"></div>
+    </div>
+    <button id="btnToc" class="icon-btn" aria-label="目录">☰</button>
+    <button id="btnMenu" class="icon-btn" aria-label="设置">⋯</button>
+  </header>
+
+  <div id="progressBar"><i></i></div>
+
+  <main id="content" class="content"></main>
+
+  <div id="pageInd" class="page-ind hidden"></div>
+
+  <!-- 目录 / 批注 -->
+  <aside id="toc" class="drawer hidden">
+    <div class="drawer-head">
+      <div class="drawer-tabs" id="drawerTabs">
+        <button data-tab="toc" class="on">目录</button>
+        <button data-tab="notes" id="tabNotes">批注</button>
+      </div>
+      <button class="icon-btn" data-close="toc">✕</button>
+    </div>
+    <div id="tocList" class="toc-list"></div>
+    <div id="noteList" class="toc-list hidden"></div>
+  </aside>
+
+  <!-- 设置 -->
+  <aside id="menu" class="sheet hidden">
+    <div class="sheet-row" id="rowMode">
+      <span class="sheet-label">显示</span>
+      <div class="seg" id="segMode">
+        <button data-mode="both">双语</button>
+        <button data-mode="zh">中文</button>
+        <button data-mode="en">英文</button>
+      </div>
+    </div>
+    <div class="sheet-note hidden" id="monoNote"></div>
+    <div class="sheet-row">
+      <span class="sheet-label">翻页</span>
+      <div class="seg" id="segPaging">
+        <button data-paging="scroll">滚动</button>
+        <button data-paging="page">翻页</button>
+      </div>
+    </div>
+    <div class="sheet-row">
+      <span class="sheet-label">评论</span>
+      <div class="seg" id="segComments">
+        <button data-comments="true">显示</button>
+        <button data-comments="false">隐藏</button>
+      </div>
+    </div>
+    <div class="sheet-row">
+      <span class="sheet-label">字号</span>
+      <div class="seg" id="segFont">
+        <button data-delta="-1">A−</button>
+        <span id="fontSizeLabel" class="seg-label">17</span>
+        <button data-delta="1">A+</button>
+      </div>
+    </div>
+    <div class="sheet-row">
+      <span class="sheet-label">主题</span>
+      <div class="seg" id="segTheme">
+        <button data-theme="light">白</button>
+        <button data-theme="sepia">纸</button>
+        <button data-theme="dark">夜</button>
+      </div>
+    </div>
+    <div class="sheet-row">
+      <span class="sheet-label">字体</span>
+      <div class="seg" id="segFontFamily">
+        <button data-font="sans">黑体</button>
+        <button data-font="serif">宋体</button>
+      </div>
+    </div>
+    <div class="sheet-row">
+      <span class="sheet-label">行距</span>
+      <div class="seg" id="segLh">
+        <button data-lh="1.6">紧</button>
+        <button data-lh="1.8">中</button>
+        <button data-lh="2.1">松</button>
+      </div>
+    </div>
+    <div class="sheet-row">
+      <span class="sheet-label">英文</span>
+      <div class="seg" id="segEnSize">
+        <button data-en="0.82">小</button>
+        <button data-en="0.92">中</button>
+        <button data-en="1">大</button>
+      </div>
+    </div>
+    <div class="sheet-foot">
+      <button id="btnDelete" class="btn-danger">删除这本书</button>
+    </div>
+  </aside>
+</section>
+
+<!-- ============ 图片查看器 ============ -->
+<div id="viewer" class="viewer hidden">
+  <div class="viewer-top">
+    <button id="viewerClose" class="icon-btn">✕</button>
+    <span id="viewerCap"></span>
+  </div>
+  <div id="viewerStage" class="viewer-stage"><img id="viewerImg" alt=""></div>
+</div>
+
+<!-- ============ 转换进度 ============ -->
+<div id="loading" class="loading hidden">
+  <div class="loading-box">
+    <div class="spinner"></div>
+    <div id="loadingTitle" class="loading-title">正在转换…</div>
+    <div class="bar"><i id="loadingBar"></i></div>
+    <div id="loadingText" class="loading-text">准备中</div>
+    <button id="btnCancel" class="btn-ghost">取消</button>
+  </div>
+</div>
+
+<!-- ============ 选中文字后的工具条 ============ -->
+<div id="selBar" class="selbar hidden">
+  <button class="dot d-y" data-color="y" aria-label="黄色高亮"></button>
+  <button class="dot d-g" data-color="g" aria-label="绿色高亮"></button>
+  <button class="dot d-b" data-color="b" aria-label="蓝色高亮"></button>
+  <button class="dot d-p" data-color="p" aria-label="粉色高亮"></button>
+  <span class="sep"></span>
+  <button class="txt-btn" data-act="comment">评论</button>
+</div>
+
+<!-- ============ 点高亮后的气泡 ============ -->
+<div id="notePop" class="notepop hidden">
+  <div class="q" id="notePopQ"></div>
+  <div class="cm" id="notePopC"></div>
+  <div class="row">
+    <button class="dot d-y" data-color="y" aria-label="黄色"></button>
+    <button class="dot d-g" data-color="g" aria-label="绿色"></button>
+    <button class="dot d-b" data-color="b" aria-label="蓝色"></button>
+    <button class="dot d-p" data-color="p" aria-label="粉色"></button>
+    <span class="grow"></span>
+    <button class="txt-btn" data-act="edit">写评论</button>
+    <button class="txt-btn danger" data-act="del">删除</button>
+  </div>
+</div>
+
+<!-- ============ 写评论 ============ -->
+<div id="noteDlg" class="dlg hidden">
+  <div class="dlg-box">
+    <div class="dlg-q" id="noteDlgQ"></div>
+    <textarea id="noteDlgText" placeholder="写点想法…"></textarea>
+    <div class="dlg-row">
+      <button class="txt-btn" data-act="cancel">取消</button>
+      <button class="txt-btn primary" data-act="save">保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="vendor/app.js"></script>
+</body>
+</html>

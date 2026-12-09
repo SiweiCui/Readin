@@ -1,0 +1,20 @@
+# 依赖
+tools/node_modules/
+
+# 打包产物（./build_web.sh 生成）
+web/vendor/
+android/app/src/main/assets/web/
+
+# 安装包 / 压缩包（要发的话走 GitHub Releases）
+*.apk
+readin-web.zip
+
+# Gradle 构建产物
+android/.gradle/
+android/build/
+android/app/build/
+
+# 本机路径（换机器时用 ANDROID_HOME，或自己建一个）
+android/local.properties
+
+.DS_Store
