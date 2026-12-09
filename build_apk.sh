@@ -2,7 +2,7 @@
 # 出一个版本。
 #
 #   ./build_apk.sh                          release，版本号取自 android/app/build.gradle
-#   PDF=/path/to/book.pdf ./build_apk.sh    构建前先跑一遍端到端
+#   PDF=/path/to/book.pdf ./build_apk.sh    端到端换成你自己那本书
 #   ./build_apk.sh --debug                  调试包（产物还是根目录的 Readin-debug.apk）
 #
 # 发新版本：改 android/app/build.gradle 里的 versionCode / versionName，再跑这个脚本。
@@ -48,23 +48,28 @@ run() {
   echo "✓ $name"
 }
 
-if [ -n "$PDF" ]; then
-  echo "== 端到端（PDF=$PDF）=="
-  run e2e_android  tools/e2e_android.mjs  "$PDF"
-  run e2e_desktop  tools/e2e_desktop.mjs  "$PDF"
-  run e2e_features tools/e2e_features.mjs "$PDF"
-  run e2e_notes    tools/e2e_notes.mjs    "$PDF"
+# 样本 PDF 入库在 tools/fixtures/，构建时不会重新生成（Chromium 每次打印出来的字节都不一样）；
+# 端到端默认跑自带的双语样本，想拿真书过一遍就 PDF=/path/to/book.pdf ./build_apk.sh
+for f in dual.compare.pdf mono-zh.pdf mono-en.pdf; do
+  [ -f "tools/fixtures/$f" ] || { echo "✗ 缺 tools/fixtures/$f：跑 node tools/make_fixtures.mjs 生成后一起提交" >&2; exit 1; }
+done
+PDF=${PDF:-tools/fixtures/dual.compare.pdf}
 
-  # 方框检查不打 OK/FAIL，单独看扫描结果里的私用区字符和替换字符数
-  out=$(node tools/chk_boxes.mjs "$PDF" 2>&1) || { echo "$out"; echo "✗ chk_boxes 运行失败" >&2; exit 1; }
-  echo "$out" | sed 's/^/  /'
-  if echo "$out" | grep -qE '"(pua|repl)": *[1-9]'; then
-    echo "✗ chk_boxes：渲染结果里有方框字符" >&2; exit 1
-  fi
-  echo "✓ chk_boxes"
-else
-  echo "== 跳过端到端（要跑就 PDF=/path/to/book.pdf ./build_apk.sh）=="
+echo "== 端到端（PDF=$PDF）=="
+run e2e_android  tools/e2e_android.mjs  "$PDF"
+run e2e_desktop  tools/e2e_desktop.mjs  "$PDF"
+run e2e_features tools/e2e_features.mjs "$PDF"
+run e2e_notes    tools/e2e_notes.mjs    "$PDF"
+run e2e_mono     tools/e2e_mono.mjs
+
+# 方框检查不打 OK/FAIL，单独看扫描结果里的私用区字符和替换字符数
+out=$(node tools/chk_boxes.mjs "$PDF" 2>&1) || { echo "$out"; echo "✗ chk_boxes 运行失败" >&2; exit 1; }
+echo "$out" | sed 's/^/  /'
+if echo "$out" | grep -qE '"(pua|repl)": *[1-9]'; then
+  echo "✗ chk_boxes：渲染结果里有方框字符" >&2; exit 1
 fi
+echo "✓ chk_boxes"
+
 run e2e_dbupgrade tools/e2e_dbupgrade.mjs
 
 # ---------------------------------------------------------------- 3. 构建

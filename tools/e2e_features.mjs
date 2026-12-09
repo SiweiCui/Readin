@@ -164,7 +164,8 @@ if (info.formulas) {
   const ok = await page.evaluate(() => {
     const img = document.querySelector('#content .blk.formula img[data-key]');
     if (!img) return null;
-    img.scrollIntoView({ block: 'center' });
+    // 翻页模式下左右各 30% 是翻页区，点那儿不会开大图；先把图滚到屏幕正中
+    img.scrollIntoView({ block: 'center', inline: 'center' });
     return { w: img.clientWidth, h: img.clientHeight, natural: img.naturalWidth };
   });
   await page.waitForTimeout(800);
