@@ -304,8 +304,17 @@ async function openBook(id) {
   const meta = await db.getBook(id);
   const book = await db.getContent(id);
   if (!meta || !book) return toast('这本书读不出来了');
+  // 进度要在任何东西改它之前读出来：applySettings() → relayout() → updateProgress() 会把
+  // S.meta.progress 冲成「当前滚动位置」，而这时候正文还没渲染、阅读器还藏着，量出来的
+  // 位置是假的（冷开是 0，热开是最后一块），进度就丢了
+  const saved = Math.max(0, Number(meta.progress && meta.progress.index) || 0);
   closeBookUrls();
-  S.meta = meta;
+  // 壳里再塞进来一个 PDF 时阅读器可能还开着：上一本读到的位置还在防抖里没存，先存掉
+  if (S.meta) {
+    clearTimeout(saveTimer);
+    db.putBook(Object.assign({}, S.meta, { lastRead: Date.now() })).catch(() => {});
+  }
+  S.meta = null; // 打开过程中不让 relayout() / updateProgress() 动到任何一本书的进度
   S.book = book;
   S.chapters = book.chapters;
   S.blocks = [];
@@ -315,6 +324,7 @@ async function openBook(id) {
   S.notes = await db.listNotes(id).catch(() => []);
   noteIndex();
   applySettings();
+  S.meta = meta;
   $('#bookTitle').textContent = meta.title;
   renderReader();
   $('#shelf').classList.add('hidden');
@@ -324,7 +334,7 @@ async function openBook(id) {
   PG.blockPage = null;
   applyPaging();
   requestAnimationFrame(() => {
-    scrollToBlock((meta.progress && meta.progress.index) || 0, false);
+    scrollToBlock(saved, false);
     updateProgress();
     loadNear();
   });
