@@ -2,6 +2,7 @@
 import { convertPdf, CFG } from './convert.js';
 import { openPdf, closePdf, renderCrop, renderPage, pdfjsLib } from './pdfview.js';
 import * as db from './db.js';
+import * as nio from './notesio.js';
 
 const $ = (s) => document.querySelector(s);
 const Android = window.Android || null;
@@ -429,6 +430,10 @@ function blockEl(b, i) {
 // ------------------------------------------------------------------ 高亮 / 评论
 const NOTE_COLORS = ['y', 'g', 'b', 'p'];
 
+function newNoteId() {
+  return 'n' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
 function noteIndex() {
   const m = new Map();
   for (const n of S.notes) {
@@ -511,6 +516,26 @@ function rerenderBlock(i) {
   }
 }
 
+/** 批量重建若干块（导入批注时用）：observeImages / loadNear / 测量只做一次，
+ *  循环调 rerenderBlock 会对全书反复量，手机上会卡 */
+function rerenderBlocks(idx) {
+  const c = $('#content');
+  for (const i of idx) {
+    const old = c.querySelector(`.blk[data-i="${i}"]`);
+    const b = S.blocks[i];
+    if (!old || !b) continue;
+    const el = blockEl(b, i);
+    if (el) old.replaceWith(el);
+  }
+  S.offsets = null;
+  observeImages();
+  loadNear();
+  if (pagingOn()) {
+    measurePaging();
+    showPageInd();
+  }
+}
+
 // ---- 选中文字
 function offsetIn(span, node, off) {
   const r = document.createRange();
@@ -535,6 +560,13 @@ function selInfo() {
   if (!txt.trim()) return null;
   const c = $('#content');
   if (!c.contains(r.commonAncestorContainer)) return null;
+  // 选区碰到评论框 / 图注一律不算：下面的兜底分支会造出一条「盖住整块、摘录却是评论
+  // 文字」的假批注，这种批注导出后在别的设备上永远对不上
+  const inBox = (n) => {
+    const el = n && (n.nodeType === 1 ? n : n.parentElement);
+    return !!(el && el.closest && el.closest('.anno, .cap'));
+  };
+  if (inBox(r.startContainer) || inBox(r.endContainer) || inBox(r.commonAncestorContainer)) return null;
   let s1 = sideSpan(r.startContainer);
   let s2 = sideSpan(r.endContainer);
   if (!s1 || !s2) {
@@ -598,7 +630,7 @@ function scheduleSel() {
 function addNote(info, color, withComment) {
   if (!S.meta || !info) return;
   const n = {
-    id: 'n' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+    id: newNoteId(),
     bookId: S.meta.id,
     block: info.block,
     side: info.side,
@@ -755,7 +787,94 @@ function setTab(tab) {
   document.querySelectorAll('#drawerTabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
   $('#tocList').classList.toggle('hidden', tab !== 'toc');
   $('#noteList').classList.toggle('hidden', tab !== 'notes');
+  const tools = $('#noteTools');
+  if (tools) tools.classList.toggle('hidden', tab !== 'notes');
   if (tab === 'notes') renderNotes();
+}
+
+// ---- 批注的导出 / 导入（把这一本书的批注搬到另一台设备上）
+function exportNotes() {
+  if (!S.meta) return;
+  if (!S.notes.length) return toast('这本书还没有批注');
+  const json = nio.serialize(nio.buildExport(S.meta, S.blocks, S.notes));
+  const name = nio.fileNameFor(S.meta);
+  // 壳里没有 DownloadListener，<a download> 下不了东西，得走系统「另存为」，结果由 onNotesSaved 回报
+  if (Android && Android.saveFile) return Android.saveFile(name, json);
+  const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000); // 立刻 revoke 的话有些浏览器会把下载取消掉
+  toast(`已导出 ${S.notes.length} 条批注`);
+}
+
+let importing = false;
+
+function importNotes() {
+  if (!S.meta) return;
+  if (importing) return toast('正在导入…');
+  if (Android && Android.pickNotes) return Android.pickNotes(); // 壳里走系统文件选择器，结果由 onNotesPicked 回报
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = '.json,application/json';
+  inp.onchange = async () => {
+    const f = inp.files[0];
+    if (f) applyNotesFile(await f.text(), f.name);
+  };
+  inp.click();
+}
+
+async function applyNotesFile(text) {
+  if (importing) return;
+  const bookId = S.meta && S.meta.id;
+  if (!bookId) return toast('先打开一本书');
+  const bookTitle = S.meta.title || '';
+  importing = true;
+  try {
+    const parsed = nio.parseImport(text);
+    if (parsed.error) return toast(parsed.error, 3200);
+    const { file, bad } = parsed;
+    if (!file.notes.length) return toast(bad ? '文件里没有可用的批注' : '这份文件里没有批注');
+    const idx = currentIndex(); // 改 DOM 之前先记下读到哪儿：批注会把块撑高，页码会漂
+    const plan = nio.planMerge(S.notes, file.notes, S.blocks);
+    const same = !file.book.fingerprint || file.book.fingerprint === nio.bookFingerprint(S.blocks);
+    if (!same && !plan.add.length && !plan.update.length) {
+      return toast(`这份批注来自《${file.book.title || '另一本书'}》，和这本书对不上，没有导入`, 4200);
+    }
+    const fresh = plan.add.map((n) => ({ ...n, id: newNoteId(), bookId }));
+    // 选文件、读文件都是异步的，这中间书可能被切走 / 删掉
+    if (!S.meta || S.meta.id !== bookId) return toast('书已经切走了，批注没有导入');
+    // 先落库，写成功了再动内存和界面——反过来会留下「界面上有、重开就没」的批注
+    await db.putNotes(fresh.concat(plan.update));
+    // 写库这一下里书也可能被切走：这时候 S.notes 已经是另一本书的了，别去动它
+    // （批注已经写进原来那本书的库里，切回去会从库里重新读出来）
+    if (!S.meta || S.meta.id !== bookId) return toast(`已导入到《${bookTitle}》，切回去就能看到`, 4200);
+    const patched = new Map(plan.update.map((n) => [n.id, n]));
+    S.notes = S.notes.map((n) => patched.get(n.id) || n).concat(fresh);
+    S.notes.sort((a, b) => a.block - b.block || a.start - b.start || a.createdAt - b.createdAt);
+    noteIndex();
+    rerenderBlocks(new Set(fresh.concat(plan.update).map((n) => n.block)));
+    applyPaging();
+    scrollToBlock(idx, false);
+    updateProgress();
+    renderNotes();
+    const parts = [];
+    if (!same) parts.push(`来自《${file.book.title || '另一本书'}》`);
+    parts.push(`导入 ${fresh.length} 条`);
+    if (plan.update.length) parts.push(`补全 ${plan.update.length} 条`);
+    if (plan.skipped) parts.push(`跳过 ${plan.skipped} 条重复`);
+    if (plan.unmatched) parts.push(`${plan.unmatched} 条没对上`);
+    if (bad) parts.push(`${bad} 条格式不对`);
+    toast(parts.join('，'), 4200);
+  } catch (e) {
+    console.error(e);
+    toast('导入失败：' + (e && e.message ? e.message : e), 4000);
+  } finally {
+    importing = false;
+  }
 }
 
 // ---- 图片懒加载
@@ -1150,6 +1269,8 @@ function initEvents() {
     await db.deleteBook(id);
     renderShelf();
   };
+  $('#btnExportNotes').onclick = exportNotes;
+  $('#btnImportNotes').onclick = importNotes;
 
   const seg = (id, fn) => {
     document.getElementById(id).addEventListener('click', (e) => {
@@ -1432,8 +1553,22 @@ window.onPdfPickFailed = function () {
   toast('没有选中文件');
 };
 
+// 安卓选完批注文件 / 存完批注文件回调
+window.onNotesPicked = function () {
+  // 内容由桥同步交过来：不走 evaluateJavascript，大文件也不用担心转义
+  const text = Android && Android.takeNotes ? Android.takeNotes() : '';
+  if (!text) return toast('这个文件读不出来');
+  applyNotesFile(text);
+};
+window.onNotesPickFailed = function () {
+  toast('没有选中文件');
+};
+window.onNotesSaved = function (ok, name) {
+  toast(ok ? `已导出到 ${name || '文件'}` : '导出失败', ok ? 2800 : 3600);
+};
+
 // 调试/测试用：把内部状态挂出来
-window.__readin = { S, PG, goPage, layoutPaging, applyPaging, selInfo, updateSel, addNote, openNoteDlg, closeNoteDlg, saveNoteDlg, setTab, hideSelBar, hideNotePop, openNotePop, rerenderBlock };
+window.__readin = { S, PG, goPage, layoutPaging, applyPaging, selInfo, updateSel, addNote, openNoteDlg, closeNoteDlg, saveNoteDlg, setTab, hideSelBar, hideNotePop, openNotePop, rerenderBlock, rerenderBlocks, exportNotes, importNotes, applyNotesFile, nio };
 
 // ------------------------------------------------------------------ 启动
 (async function main() {

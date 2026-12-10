@@ -60,6 +60,7 @@ run e2e_android  tools/e2e_android.mjs  "$PDF"
 run e2e_desktop  tools/e2e_desktop.mjs  "$PDF"
 run e2e_features tools/e2e_features.mjs "$PDF"
 run e2e_notes    tools/e2e_notes.mjs    "$PDF"
+run e2e_notesio  tools/e2e_notesio.mjs  "$PDF"
 run e2e_mono     tools/e2e_mono.mjs
 
 # 方框检查不打 OK/FAIL，单独看扫描结果里的私用区字符和替换字符数

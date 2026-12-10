@@ -302,6 +302,14 @@ body.no-comments .anno { display: none; }
 .note-item:active { background: var(--card); }
 .note-empty { padding: 28px 20px; color: var(--muted); font-size: 13.5px; line-height: 1.7; text-align: center; }
 
+/* 批注页签下面的导出 / 导入 */
+.note-tools {
+  flex: none; display: flex; gap: 8px;
+  padding: 8px 12px calc(10px + var(--safe-bottom));
+  border-top: 1px solid var(--rule); background: var(--bg);
+}
+.note-tools .txt-btn { flex: 1; text-align: center; }
+
 /* ---------------- 抽屉 / 设置 ---------------- */
 .drawer, .sheet {
   position: absolute; z-index: 20; background: var(--bg);

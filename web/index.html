@@ -53,6 +53,11 @@
     </div>
     <div id="tocList" class="toc-list"></div>
     <div id="noteList" class="toc-list hidden"></div>
+    <!-- 批注页签下面的导出 / 导入：得放在 #noteList 外面，renderNotes() 会把它清空 -->
+    <div id="noteTools" class="note-tools hidden">
+      <button id="btnExportNotes" class="txt-btn">导出批注</button>
+      <button id="btnImportNotes" class="txt-btn">导入批注</button>
+    </div>
   </aside>
 
   <!-- 设置 -->

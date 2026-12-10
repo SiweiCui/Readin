@@ -25,6 +25,7 @@ web/                浏览器端源码，也是安卓 assets 的来源
   js/convert.js     解析器：PDF → blocks（版面、配对、段落、章节、图表公式）
   js/pdfview.js     pdf.js 封装：打开 PDF、整页渲染、局部裁剪
   js/db.js          IndexedDB：books / content / images / notes
+  js/notesio.js     批注导出 / 导入：格式、按摘录重定位、合并（纯函数，不碰 DOM / db）
   vendor/           产物，build_web.sh 生成，不入库
 tools/
   make_fixtures.mjs 生成端到端用的样本 PDF（Chromium 打印）
@@ -54,6 +55,21 @@ build_apk.sh        发版：打包 web → 端到端 → 构建签名 APK → �
 - **公式**（`formulaRegions`）：数学字符密集、数学字体名、短行、上下留白的带等号 ASCII 行。
 - 落在图 / 表 / 公式区域里的行不进正文流，改为按 `cropScale` / `formulaScale` 裁剪成图。
 - **页眉页脚**（`detectBands`）：出现在一半以上页面、且落在页面顶 / 底 10% 的行会被丢掉。
+
+## 批注怎么跨设备搬（`web/js/notesio.js`）
+
+批注只存在本机 IndexedDB 里，书 id 是随机生成的，所以换一台设备就看不到。导出 / 导入是为了这个：
+
+- **格式**：`readin-notes` v1 的 JSON，文件名 `<书名>.readin-notes.json`。每条带摘录 `text`、
+  位置 `block/side/start/end`（只当提示）和折叠空白后的前后文 `pre/post`。
+- **导入不直接信位置**：按摘录在目标设备的 `S.blocks` 里重新找——先找文件里写的那个块，
+  找不到再全书扫；`pre/post` 全等、同块、区间重叠都加分。摘录短于 4 个字又没有硬证据的
+  宁可不导（两个字的书里能出现上千次）。`side` 写成实际找到的那一侧。
+- **合并**：重复的跳过，从不删、也不覆盖本机已有的批注；文件里有评论而本机那条没有就补上。
+- **壳里**：`Android.saveFile` → `ACTION_CREATE_DOCUMENT` + `openOutputStream(uri, "wt")`
+  （默认的 `"w"` 在不少 provider 上不截断）；`Android.pickNotes` → `ACTION_OPEN_DOCUMENT`，
+  内容读进内存后由 `Android.takeNotes()` 同步交给页面（不进 `evaluateJavascript`，大文件不用转义）。
+- 端到端：`tools/e2e_notesio.mjs`——A 导出 → 空设备 B 导入 → 位置全错的 C 仍然落回原块。
 
 ## 开发要领
 

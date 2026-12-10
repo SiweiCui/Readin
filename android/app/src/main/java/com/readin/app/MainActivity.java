@@ -19,8 +19,11 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /**
@@ -36,11 +39,19 @@ public class MainActivity extends Activity {
     private static final String HOST = "appassets.androidplatform.net";
     private static final String BASE = "https://" + HOST + "/";
     private static final int REQ_PICK = 1001;
+    private static final int REQ_SAVE = 1002;
+    private static final int REQ_NOTES = 1003;
+    private static final int MAX_NOTES_BYTES = 4 * 1024 * 1024;
 
     private WebView web;
     private Uri pdfUri;
     private String pdfName = "book.pdf";
     private String pendingName;
+    // 导出：等用户选完「另存为」的位置再写出去。桥在别的线程上跑，所以要 volatile
+    private volatile String pendingSave;
+    private volatile String pendingSaveName;
+    // 导入：选中的批注文件读进内存，等 JS 同步来取
+    private volatile String pendingNotes;
     private boolean pageReady = false;
     private boolean inReader = false;
 
@@ -169,6 +180,29 @@ public class MainActivity extends Activity {
             act.runOnUiThread(act::pick);
         }
 
+        /** 导出批注：内容先存着，等用户在系统「另存为」里选完位置再写出去 */
+        @JavascriptInterface
+        public void saveFile(String name, String content) {
+            if (act.pendingSave != null) return; // 一次只存一份，免得第二次点把第一次的内容盖掉
+            if (content == null) return;
+            act.pendingSaveName = name;
+            act.pendingSave = content;
+            act.runOnUiThread(act::createDoc);
+        }
+
+        @JavascriptInterface
+        public void pickNotes() {
+            act.runOnUiThread(act::pickNotesDoc);
+        }
+
+        /** 导入批注：取走选中的文件内容，取完即清。同步取值，大内容不用塞进 evaluateJavascript */
+        @JavascriptInterface
+        public String takeNotes() {
+            String s = act.pendingNotes;
+            act.pendingNotes = null;
+            return s == null ? "" : s;
+        }
+
         @JavascriptInterface
         public void setInReader(boolean v) {
             act.inReader = v;
@@ -194,8 +228,15 @@ public class MainActivity extends Activity {
                 case '\n': b.append("\\n"); break;
                 case '\r': b.append("\\r"); break;
                 default:
-                    if (c < 0x20) b.append(String.format(Locale.US, "\\u%04x", (int) c));
-                    else b.append(c);
+                    if (c < 0x20 || c == 0x2028 || c == 0x2029) {
+                        b.append(String.format(Locale.US, "\\u%04x", (int) c));
+                    } else if (Character.isHighSurrogate(c) && (i + 1 >= s.length() || !Character.isLowSurrogate(s.charAt(i + 1)))) {
+                        b.append(String.format(Locale.US, "\\u%04x", (int) c)); // 孤立的代理项
+                    } else if (Character.isLowSurrogate(c) && (i == 0 || !Character.isHighSurrogate(s.charAt(i - 1)))) {
+                        b.append(String.format(Locale.US, "\\u%04x", (int) c));
+                    } else {
+                        b.append(c);
+                    }
             }
         }
         return b.append('"').toString();
@@ -214,9 +255,134 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ------------------------------------------------------------ 批注的导出 / 导入
+    private void createDoc() {
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/json");
+        i.putExtra(Intent.EXTRA_TITLE, safeName(pendingSaveName));
+        try {
+            startActivityForResult(i, REQ_SAVE);
+        } catch (Exception e) {
+            pendingSave = null;
+            Toast.makeText(this, "没有找到文件管理器", Toast.LENGTH_SHORT).show();
+            callJs("window.onNotesSaved && window.onNotesSaved(false)");
+        }
+    }
+
+    private void pickNotesDoc() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        // 只给 application/json 的话，不少国产 ROM 的文件管理器会灰掉、列表是空的；
+        // 反正 JS 那边要校验 format，读进来再认
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/json", "text/plain", "application/octet-stream"});
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(i, REQ_NOTES);
+        } catch (Exception e) {
+            Toast.makeText(this, "没有找到文件管理器", Toast.LENGTH_SHORT).show();
+            callJs("window.onNotesPickFailed && window.onNotesPickFailed()");
+        }
+    }
+
+    private static String safeName(String n) {
+        if (n == null || n.trim().isEmpty()) return "notes.json";
+        return n.replaceAll("[\\\\/:*?\"<>|\\r\\n\\t]+", "_");
+    }
+
+    private void saveResult(int resultCode, Intent data) {
+        String body = pendingSave;
+        pendingSave = null;
+        pendingSaveName = null;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null || body == null) {
+            Toast.makeText(this, "没有保存", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Uri u = data.getData();
+        boolean ok = false;
+        OutputStream os = null;
+        try {
+            // "wt"：默认的 "w" 在不少 provider 上不截断，文件变短时会留下旧内容的尾巴，JSON 直接坏掉
+            os = getContentResolver().openOutputStream(u, "wt");
+            if (os != null) {
+                os.write(body.getBytes(StandardCharsets.UTF_8));
+                os.flush();
+                ok = true;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "save notes failed", e);
+        } finally {
+            if (os != null) {
+                try {
+                    os.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        if (!ok) {
+            Toast.makeText(this, "导出失败", Toast.LENGTH_SHORT).show();
+            callJs("window.onNotesSaved && window.onNotesSaved(false)");
+            return;
+        }
+        callJs("window.onNotesSaved && window.onNotesSaved(true," + jsString(displayName(u)) + ")");
+    }
+
+    private void notesResult(int resultCode, Intent data) {
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            callJs("window.onNotesPickFailed && window.onNotesPickFailed()");
+            return;
+        }
+        Uri u = data.getData();
+        String body = null;
+        InputStream is = null;
+        try {
+            is = getContentResolver().openInputStream(u);
+            if (is != null) body = readAll(is, MAX_NOTES_BYTES);
+        } catch (Exception e) {
+            Log.w(TAG, "read notes failed", e);
+        } finally {
+            if (is != null) {
+                try {
+                    is.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        if (body == null) {
+            Toast.makeText(this, "这个文件读不出来（可能太大）", Toast.LENGTH_SHORT).show();
+            callJs("window.onNotesPickFailed && window.onNotesPickFailed()");
+            return;
+        }
+        pendingNotes = body;
+        callJs("window.onNotesPicked && window.onNotesPicked(" + jsString(displayName(u)) + ")");
+    }
+
+    /** 整个文件读进内存；超过 max 字节就返回 null */
+    private static String readAll(InputStream is, int max) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int n;
+        while ((n = is.read(buf)) > 0) {
+            total += n;
+            if (total > max) return null;
+            out.write(buf, 0, n);
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_SAVE) {
+            saveResult(resultCode, data);
+            return;
+        }
+        if (requestCode == REQ_NOTES) {
+            notesResult(resultCode, data);
+            return;
+        }
         if (requestCode != REQ_PICK) return;
         if (resultCode == RESULT_OK && data != null && data.getData() != null) {
             pdfUri = data.getData();

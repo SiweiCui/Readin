@@ -134,3 +134,13 @@ export async function deleteNote(id) {
   t.objectStore('notes').delete(id);
   await done(t);
 }
+
+// 导入批注时一次写一批：一个事务，要么全写进去要么全不写，不会留下半截
+export async function putNotes(list) {
+  if (!list || !list.length) return;
+  const db = await openDb();
+  const t = tx(db, ['notes'], 'readwrite');
+  const s = t.objectStore('notes');
+  for (const n of list) s.put(n);
+  await done(t);
+}
