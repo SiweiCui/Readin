@@ -11,8 +11,8 @@ android {
         minSdk 24
         targetSdk 34
         // 每出一个版本：versionCode +1，versionName 改成新版本号，然后跑 ./build_apk.sh
-        versionCode 4
-        versionName '1.0.2'
+        versionCode 5
+        versionName '1.0.3'
     }
 
     signingConfigs {
