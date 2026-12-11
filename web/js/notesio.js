@@ -14,6 +14,7 @@ const CTX = 16; // 前后文各取多少个字
 const SHORT = 4; // 短于这个长度的摘录必须有硬证据才认（一两个字全书能出现上千次）
 const MAX_TEXT = 4000;
 const MAX_COMMENT = 20000;
+export const MAX_TOMBSTONES = 500; // 一本书最多留这么多条删除记录，超了丢最老的
 const COLORS = ['y', 'g', 'b', 'p'];
 const WS = /\s/;
 const IMG_TYPES = ['fig', 'table', 'formula'];
@@ -228,6 +229,24 @@ function cleanNote(n) {
   };
 }
 
+/** 清洗一条删除记录：没摘录的丢掉，位置缺失不算错（和批注一样只当提示） */
+function cleanTombstone(t) {
+  if (!t || typeof t !== 'object') return null;
+  const text = collapse(t.text || '').slice(0, MAX_TEXT);
+  if (!text) return null;
+  const num = (v) => (Number.isInteger(v) && v >= 0 ? v : -1);
+  return {
+    block: num(t.block),
+    side: t.side === 'en' ? 'en' : 'zh',
+    start: num(t.start),
+    end: Number.isInteger(t.end) && t.end > num(t.start) ? t.end : -1,
+    text,
+    pre: typeof t.pre === 'string' ? t.pre.slice(0, 64) : '',
+    post: typeof t.post === 'string' ? t.post.slice(0, 64) : '',
+    deletedAt: Number.isFinite(t.deletedAt) ? t.deletedAt : Date.now(),
+  };
+}
+
 /** 解析并校验一个批注文件。返回 { file, bad } 或 { error }（error 是给用户看的话）。 */
 export function parseImport(text) {
   let raw;
@@ -246,6 +265,12 @@ export function parseImport(text) {
     if (c) notes.push(c);
     else bad++;
   }
+  // 同步文件里带的删除记录：导入路径不读它（导入永远只增不删），只有同步才用
+  const deleted = [];
+  for (const t of Array.isArray(raw.deleted) ? raw.deleted : []) {
+    const c = cleanTombstone(t);
+    if (c) deleted.push(c);
+  }
   const book = raw.book && typeof raw.book === 'object' ? raw.book : {};
   return {
     file: {
@@ -256,6 +281,7 @@ export function parseImport(text) {
       },
       exportedAt: Number.isFinite(raw.exportedAt) ? raw.exportedAt : 0,
       notes,
+      deleted,
     },
     bad,
   };
@@ -330,7 +356,12 @@ function contextOf(blocks, n, cache) {
   return null;
 }
 
-export function buildExport(meta, blocks, notes) {
+/**
+ * 拼一个导出文件。opts 只给同步用：
+ *   fingerprint  用 meta 上存的那个指纹（路由键要稳定，不能跟着解析器版本变）
+ *   deleted      带上删除记录；手动导出不传，文件里就没有 deleted
+ */
+export function buildExport(meta, blocks, notes, opts = {}) {
   const cache = new Map();
   const out = (notes || []).map((n) => {
     const o = {
@@ -352,17 +383,26 @@ export function buildExport(meta, blocks, notes) {
     }
     return o;
   });
-  return {
+  const file = {
     format: FORMAT,
     version: VERSION,
     exportedAt: Date.now(),
     book: {
       title: (meta && meta.title) || '',
-      fingerprint: bookFingerprint(blocks),
+      fingerprint: opts.fingerprint || bookFingerprint(blocks),
       blockCount: (blocks || []).length,
     },
     notes: out,
   };
+  if (opts.deleted && opts.deleted.length) {
+    const del = [];
+    for (const t of opts.deleted) {
+      const c = cleanTombstone(t);
+      if (c) del.push(c);
+    }
+    if (del.length) file.deleted = del;
+  }
+  return file;
 }
 
 /** 变成文件内容。孤立代理项转义掉：老 WebView 往 Java 传字符串时会把它变成 ? */
@@ -379,4 +419,157 @@ export function serialize(file) {
     if (prev >= 0xd800 && prev <= 0xdbff) return ''; // 已经跟前半一起处理过了
     return '\\u' + c.toString(16);
   });
+}
+
+// ------------------------------------------------------------------ 同步用的合并
+//
+// 同步和手动导入只差两条：
+//   · 冲突严格后写赢（updatedAt 大的赢）。手动导入那条路会「文件里有评论而本机没有就补上」，
+//     不看时间；同步不能这样，否则一份旧文件能把刚改的评论顶掉。
+//   · 删除会传播：删掉的批注留一条删除记录（墓碑），别的设备同步时按它删掉同一条。
+
+/** 一条批注被删掉时留下的记录。别的设备靠摘录 + 前后文把它对回自己的块上，再删掉同一条。 */
+export function tombstoneOf(note, blocks, deletedAt = Date.now()) {
+  if (!note || !note.text) return null;
+  const t = {
+    block: Number.isInteger(note.block) ? note.block : -1,
+    side: note.side === 'en' ? 'en' : 'zh',
+    start: Number.isInteger(note.start) ? note.start : -1,
+    end: Number.isInteger(note.end) ? note.end : -1,
+    text: collapse(note.text).slice(0, MAX_TEXT),
+    deletedAt,
+  };
+  const ctx = contextOf(blocks || [], note, new Map());
+  if (ctx) {
+    t.pre = ctx.pre;
+    t.post = ctx.post;
+  }
+  return t;
+}
+
+/**
+ * 两份内容是不是一样。只比语义：坐标、srcId、前后文、导出时间都不比——
+ * 两台设备按摘录重定位出来的坐标天然可能不同，比进去的话每次同步都会互相推一个空提交。
+ */
+export function sameContent(a, b) {
+  const key = (f, list, fields) =>
+    ((f && f[list]) || [])
+      .map((x) => fields.map((k) => String(x && x[k] == null ? '' : x[k])).join('\u0001'))
+      .sort();
+  const notes = (f) => key(f, 'notes', ['text', 'color', 'comment', 'createdAt', 'updatedAt']);
+  const dels = (f) => key(f, 'deleted', ['text', 'deletedAt']);
+  const eq = (x, y) => x.length === y.length && x.every((v, i) => v === y[i]);
+  return eq(notes(a), notes(b)) && eq(dels(a), dels(b));
+}
+
+/**
+ * 同步时的合并：本机批注 + 远端批注 + 两边的删除记录 → 最终状态。
+ * local = { notes, tombstones }，remote = { notes, deleted }。
+ * 返回 { add, update, remove, tombstones, unmatched, dropped }：
+ *   add        要新增的批注（没有 id / bookId，调用方补）
+ *   update     被改过的旧批注（整条给出，直接 put）
+ *   remove     要删掉的本机批注 id
+ *   tombstones 合并后的删除记录（调用方存回 meta，并跟着文件推上去）
+ *   unmatched  远端有多少条对不上本机（这几条不能推回去，否则会把它们从文件里挤掉）
+ *   dropped    墓碑超过上限被丢掉多少条
+ */
+export function planSync(local, remote, blocks) {
+  const cache = new Map();
+  const pool = ((local && local.notes) || []).map((n) => ({ n, fresh: false, dirty: false }));
+  let unmatched = 0;
+
+  // 1. 远端批注对回本机坐标；和本机已有的（含本次刚接受的）比
+  for (const src of (remote && remote.notes) || []) {
+    const pos = reanchor(src, blocks, cache);
+    if (!pos) {
+      unmatched++;
+      continue;
+    }
+    const hit = pool.find((e) => isDup(e.n, pos));
+    if (!hit) {
+      pool.push({
+        n: {
+          block: pos.block,
+          side: pos.side,
+          start: pos.start,
+          end: pos.end,
+          text: src.text,
+          color: src.color,
+          comment: src.comment || '',
+          createdAt: src.createdAt,
+          updatedAt: src.updatedAt,
+        },
+        fresh: true,
+        dirty: false,
+      });
+      continue;
+    }
+    const cur = hit.n;
+    const newer = (src.updatedAt || 0) > (cur.updatedAt || 0);
+    if (newer && ((src.comment || '') !== (cur.comment || '') || src.color !== cur.color)) {
+      hit.n = { ...cur, comment: src.comment || '', color: src.color, updatedAt: src.updatedAt };
+      hit.dirty = true;
+    }
+  }
+
+  // 2. 墓碑：本机的原样留着，远端的对回本机坐标；对不上的也原样留着，只负责继续传播
+  const tombs = [];
+  const addTomb = (t, anchored) => {
+    // 只按「摘录 + 删除时间」去重，不按坐标：两台设备的坐标天然不同，按坐标去重的话
+    // 一台把两条合成一条、另一台还是两条，sameContent 就会一直判不一样，两边来回推
+    const same = tombs.find((x) => x.text === t.text && x.deletedAt === t.deletedAt);
+    if (!same) {
+      tombs.push({ ...t, anchored });
+      return;
+    }
+    // 认得的那条优先（只有它带着本机坐标，才真的删得掉批注）
+    if (anchored && !same.anchored) {
+      same.anchored = true;
+      same.block = t.block;
+      same.side = t.side;
+      same.start = t.start;
+      same.end = t.end;
+    }
+  };
+  // 本机墓碑带着本机坐标，但位置烂掉的话（老数据、手改过）它删不掉任何东西，只该负责传播
+  const placed = (t) =>
+    !!t && Number.isInteger(t.block) && t.block >= 0 && t.block < (blocks || []).length && Number.isInteger(t.start) && t.start >= 0 && Number.isInteger(t.end) && t.end > t.start;
+  for (const t of (local && local.tombstones) || []) addTomb(t, placed(t));
+  for (const t of (remote && remote.deleted) || []) {
+    const pos = reanchor(t, blocks, cache);
+    if (pos) addTomb({ ...t, block: pos.block, side: pos.side, start: pos.start, end: pos.end }, true);
+    else addTomb(t, false);
+  }
+  tombs.sort((a, b) => (a.deletedAt || 0) - (b.deletedAt || 0));
+  let dropped = 0;
+  while (tombs.length > MAX_TOMBSTONES) {
+    tombs.shift();
+    dropped++;
+  }
+
+  // 3. 墓碑生效：删除记录不比批注旧就删掉它（删除之后又改过的批注留下）
+  const killed = (n) => tombs.some((t) => t.anchored && isDup(n, t) && (t.deletedAt || 0) >= (n.updatedAt || 0));
+  const add = [];
+  const update = [];
+  const remove = [];
+  for (const e of pool) {
+    if (killed(e.n)) {
+      if (!e.fresh && e.n.id) remove.push(e.n.id);
+      continue;
+    }
+    if (e.fresh) add.push(e.n);
+    else if (e.dirty) update.push(e.n);
+  }
+  return {
+    add,
+    update,
+    remove,
+    tombstones: tombs.map((t) => {
+      const o = { ...t };
+      delete o.anchored;
+      return o;
+    }),
+    unmatched,
+    dropped,
+  };
 }

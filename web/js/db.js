@@ -144,3 +144,13 @@ export async function putNotes(list) {
   for (const n of list) s.put(n);
   await done(t);
 }
+
+// 同步时删一批（别的设备上删掉的）：同样一个事务
+export async function deleteNotes(ids) {
+  if (!ids || !ids.length) return;
+  const db = await openDb();
+  const t = tx(db, ['notes'], 'readwrite');
+  const s = t.objectStore('notes');
+  for (const id of ids) s.delete(id);
+  await done(t);
+}

@@ -14,7 +14,10 @@
 <section id="shelf" class="view">
   <header class="shelf-top">
     <h1>书架</h1>
-    <button id="btnImport" class="btn-primary">导入 PDF</button>
+    <div class="shelf-actions">
+      <button id="btnSync" class="btn-ghost">同步批注</button>
+      <button id="btnImport" class="btn-primary">导入 PDF</button>
+    </div>
   </header>
   <div id="bookList" class="book-list"></div>
   <div id="shelfEmpty" class="empty">
@@ -57,6 +60,7 @@
     <div id="noteTools" class="note-tools hidden">
       <button id="btnExportNotes" class="txt-btn">导出批注</button>
       <button id="btnImportNotes" class="txt-btn">导入批注</button>
+      <button id="btnSyncNotes" class="txt-btn">同步</button>
     </div>
   </aside>
 
@@ -183,6 +187,25 @@
     <div class="dlg-row">
       <button class="txt-btn" data-act="cancel">取消</button>
       <button class="txt-btn primary" data-act="save">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 同步配置 ============ -->
+<div id="syncDlg" class="dlg hidden">
+  <div class="dlg-box sync-box">
+    <div class="dlg-title">批注同步</div>
+    <label class="fld"><span>仓库</span><input id="syncRepo" type="text" placeholder="owner/repo" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label class="fld"><span>分支</span><input id="syncBranch" type="text" placeholder="留空用默认分支" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label class="fld"><span>路径</span><input id="syncPrefix" type="text" placeholder="readin-notes" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label class="fld"><span>API</span><input id="syncApi" type="url" placeholder="https://api.github.com" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label class="fld"><span>Token</span><input id="syncToken" type="password" placeholder="ghp_…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <div id="syncNote" class="dlg-note"></div>
+    <div class="dlg-row">
+      <button class="txt-btn" data-act="test">测试连接</button>
+      <button class="txt-btn" data-act="cancel">取消</button>
+      <button class="txt-btn" data-act="save">保存</button>
+      <button class="txt-btn primary" data-act="sync">保存并同步</button>
     </div>
   </div>
 </div>

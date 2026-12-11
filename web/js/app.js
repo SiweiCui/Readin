@@ -3,6 +3,8 @@ import { convertPdf, CFG } from './convert.js';
 import { openPdf, closePdf, renderCrop, renderPage, pdfjsLib } from './pdfview.js';
 import * as db from './db.js';
 import * as nio from './notesio.js';
+import * as gs from './gitsync.js';
+import * as sync from './sync.js';
 
 const $ = (s) => document.querySelector(s);
 const Android = window.Android || null;
@@ -25,13 +27,31 @@ const S = {
 };
 
 // ------------------------------------------------------------------ 设置
-const DEF = { mode: 'both', size: 17, theme: 'light', family: 'sans', lh: 1.8, en: 0.92, paging: 'scroll', comments: true };
+const DEF = {
+  mode: 'both',
+  size: 17,
+  theme: 'light',
+  family: 'sans',
+  lh: 1.8,
+  en: 0.92,
+  paging: 'scroll',
+  comments: true,
+  sync: { owner: '', repo: '', branch: '', prefix: 'readin-notes', apiBase: 'https://api.github.com', token: '' },
+};
 
 function loadSettings() {
   try {
     return { ...DEF, ...JSON.parse(localStorage.getItem('readin.settings') || '{}') };
   } catch (e) {
     return { ...DEF };
+  }
+}
+
+function saveSettings() {
+  try {
+    localStorage.setItem('readin.settings', JSON.stringify(S.settings));
+  } catch (e) {
+    /* 存不了就算了，界面上的设置还是生效的 */
   }
 }
 
@@ -67,7 +87,7 @@ function applySettings() {
   }
   const meta = document.querySelector('meta[name=theme-color]');
   if (meta) meta.content = s.theme === 'dark' ? '#14151a' : s.theme === 'sepia' ? '#f4ecd8' : '#ffffff';
-  localStorage.setItem('readin.settings', JSON.stringify(s));
+  saveSettings();
   relayout();
 }
 
@@ -194,6 +214,10 @@ async function importPdf(source) {
 
     await db.putContent(id, book);
     const blockCount = book.chapters.reduce((s, c) => s + c.blocks.length, 0);
+    // 指纹跟着书走：同步时用它认远端那个文件（路由键要稳定，不能每次现算）
+    const flat = [];
+    for (const ch of book.chapters) for (const b of ch.blocks) flat.push(b);
+    const fingerprint = nio.bookFingerprint(flat);
     // 书名优先用正文里字号最大的那条，文件名（xxx_compress.compare）太丑
     const firstCh = book.chapters[0];
     const cand = firstCh
@@ -212,6 +236,7 @@ async function importPdf(source) {
       lastRead: Date.now(),
       coverKey,
       blockCount,
+      fingerprint,
       mono: !!book.mono,
       lang: book.lang || null,
       stats: {
@@ -639,6 +664,7 @@ function scheduleSel() {
 // 否则 pointerup 会再跑一次 updateSel，把同一条高亮建两遍。
 function addNote(info, color, withComment) {
   if (!S.meta || !info) return;
+  if (sync.isSyncing()) return toast('正在同步，稍等一下');
   const n = {
     id: newNoteId(),
     bookId: S.meta.id,
@@ -699,6 +725,7 @@ function openNotePop(target) {
 
 function setNoteColor(n, color) {
   if (!n || n.color === color) return;
+  if (sync.isSyncing()) return toast('正在同步，稍等一下');
   n.color = color;
   n.updatedAt = Date.now();
   rerenderBlock(n.block);
@@ -708,6 +735,18 @@ function setNoteColor(n, color) {
 
 function removeNote(n) {
   if (!n) return;
+  if (sync.isSyncing()) return toast('正在同步，稍等一下');
+  // 删之前先留一条删除记录（墓碑）：别的设备同步时靠摘录 + 前后文把同一条也删掉，
+  // 不留的话 A 上删掉的批注，B 同步时又会被推回来
+  if (S.meta && n.text) {
+    const t = nio.tombstoneOf(n, S.blocks);
+    if (t) {
+      const list = (Array.isArray(S.meta.tombstones) ? S.meta.tombstones : []).concat(t);
+      list.sort((a, b) => (a.deletedAt || 0) - (b.deletedAt || 0));
+      S.meta.tombstones = list.slice(-nio.MAX_TOMBSTONES);
+      db.putBook(S.meta).catch(() => {});
+    }
+  }
   S.notes = S.notes.filter((x) => x.id !== n.id);
   noteIndex();
   hideNotePop();
@@ -737,6 +776,8 @@ function closeNoteDlg() {
 function saveNoteDlg() {
   const n = dlgNote;
   if (!n) return closeNoteDlg();
+  // 早退但不关弹层：同步完再点保存，别把用户刚打的字丢了
+  if (sync.isSyncing()) return toast('正在同步，稍等一下');
   n.comment = $('#noteDlgText').value.trim();
   n.updatedAt = Date.now();
   closeNoteDlg();
@@ -839,6 +880,7 @@ function importNotes() {
 
 async function applyNotesFile(text) {
   if (importing) return;
+  if (sync.isSyncing()) return toast('正在同步，稍等一下');
   const bookId = S.meta && S.meta.id;
   if (!bookId) return toast('先打开一本书');
   const bookTitle = S.meta.title || '';
@@ -885,6 +927,155 @@ async function applyNotesFile(text) {
   } finally {
     importing = false;
   }
+}
+
+// ---- 批注同步：一个私仓管书架上所有书的批注
+function syncCfg() {
+  const s = (S.settings && S.settings.sync) || {};
+  const owner = String(s.owner || '').trim();
+  const repo = String(s.repo || '').trim();
+  const token = String(s.token || '').trim();
+  const prefix = gs.normalizePrefix(s.prefix);
+  if (!owner || !repo || !token || !prefix) return null;
+  const apiBase = String(s.apiBase || '').trim() || 'https://api.github.com';
+  return { owner, repo, token, prefix, apiBase, branch: String(s.branch || '').trim() };
+}
+
+function syncHooks() {
+  return {
+    newNoteId,
+    onProgress: (t) => toast(t, 60000),
+    // 正在读的那本必须原地改 S.meta：backToShelf / 进度防抖里的 putBook 会把墓碑冲掉
+    patchMeta: async (id, fields) => {
+      if (S.meta && S.meta.id === id) {
+        Object.assign(S.meta, fields);
+        await db.putBook(S.meta).catch(() => {});
+        return;
+      }
+      const m = await db.getBook(id);
+      if (!m) return;
+      Object.assign(m, fields);
+      await db.putBook(m).catch(() => {});
+    },
+  };
+}
+
+function syncFail(e) {
+  if (!(e && e.kind)) console.error(e); // 预期里的网络错误（401 / 409…）已经给用户看过话了，不刷控制台
+  toast('同步失败：' + gs.describeError(e), 4500);
+}
+
+async function syncAll() {
+  const cfg = syncCfg();
+  if (!cfg) return openSyncDlg('all');
+  if (sync.isSyncing()) return toast('正在同步…');
+  toast('正在同步…', 60000);
+  try {
+    const res = await sync.runSync({ cfg, hooks: syncHooks() });
+    if (res.error) return toast(res.error);
+    toast(res.summary, 5200);
+  } catch (e) {
+    syncFail(e);
+  }
+}
+
+async function syncBook() {
+  if (!S.meta) return;
+  const cfg = syncCfg();
+  if (!cfg) return openSyncDlg('book');
+  if (sync.isSyncing()) return toast('正在同步…');
+  const bookId = S.meta.id;
+  const bookTitle = S.meta.title || '';
+  const idx = currentIndex(); // 改 DOM 之前先记下读到哪儿：批注会把块撑高，页码会漂
+  toast('正在同步…', 60000);
+  try {
+    const res = await sync.runSync({ cfg, bookIds: [bookId], hooks: syncHooks() });
+    if (res.error) return toast(res.error);
+    // 选书、切书都是异步的，这中间书可能被切走 / 删掉
+    if (!S.meta || S.meta.id !== bookId) return toast(`已同步《${bookTitle}》，切回去就能看到`, 4200);
+    // 以库为准重读一遍，不信计划里的内存对象
+    S.notes = await db.listNotes(bookId);
+    noteIndex();
+    const mine = res.books.find((b) => b.id === bookId);
+    const changed = new Set((mine && mine.changed) || []);
+    if (changed.size) rerenderBlocks(changed);
+    applyPaging();
+    scrollToBlock(idx, false);
+    updateProgress();
+    renderNotes();
+    toast(res.summary, 5200);
+  } catch (e) {
+    syncFail(e);
+  }
+}
+
+// ---- 同步配置弹层（书架上也能开，所以用 .dlg 那套而不是挂在 #reader 上的抽屉）
+let syncAfter = null; // 关掉弹层后要同步什么：'all' 整个书架 / 'book' 当前这本
+let syncBusy = false;
+
+function syncNote(msg, isErr) {
+  const el = $('#syncNote');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.classList.toggle('err', !!isErr);
+}
+
+function openSyncDlg(after) {
+  syncAfter = after || 'all';
+  const s = (S.settings && S.settings.sync) || {};
+  $('#syncRepo').value = s.owner && s.repo ? s.owner + '/' + s.repo : s.repo || '';
+  $('#syncBranch').value = s.branch || '';
+  $('#syncPrefix').value = s.prefix || 'readin-notes';
+  $('#syncApi').value = s.apiBase || 'https://api.github.com';
+  $('#syncToken').value = s.token || '';
+  syncNote('');
+  $('#syncDlg').classList.remove('hidden');
+}
+
+function closeSyncDlg() {
+  $('#syncDlg').classList.add('hidden');
+  syncAfter = null;
+}
+
+function readSyncDlg() {
+  const pr = gs.parseRepo($('#syncRepo').value);
+  if (!pr) return { error: '仓库要写成 owner/repo，或者直接粘 GitHub 网址' };
+  const prefix = gs.normalizePrefix($('#syncPrefix').value);
+  if (!prefix) return { error: '路径前缀里有不合法的字符' };
+  const apiBase = $('#syncApi').value.trim() || 'https://api.github.com';
+  if (!/^https?:\/\//i.test(apiBase)) return { error: 'API 地址要以 https:// 开头' };
+  const token = $('#syncToken').value.trim();
+  if (!token) return { error: '还没有填 Token' };
+  return { cfg: { owner: pr.owner, repo: pr.repo, branch: $('#syncBranch').value.trim(), prefix, apiBase, token } };
+}
+
+async function testSyncDlg() {
+  if (syncBusy) return;
+  const r = readSyncDlg();
+  if (r.error) return syncNote(r.error, true);
+  syncBusy = true;
+  syncNote('正在连接…');
+  try {
+    const info = await gs.testConnection(r.cfg);
+    const parts = [`连上了 ${info.fullName}`, info.isPrivate ? '私仓' : '公开仓库', `默认分支 ${info.defaultBranch || '（还没有）'}`, `${info.files} 份批注文件`];
+    if (!info.canPush) parts.push('但这个 Token 看起来没有写权限');
+    syncNote(parts.join('，'), !info.canPush);
+  } catch (e) {
+    syncNote(gs.describeError(e), true);
+  } finally {
+    syncBusy = false;
+  }
+}
+
+function saveSyncDlg(andSync) {
+  const r = readSyncDlg();
+  if (r.error) return syncNote(r.error, true);
+  S.settings.sync = { ...r.cfg };
+  saveSettings();
+  const after = syncAfter;
+  closeSyncDlg();
+  if (andSync && after) return after === 'book' ? syncBook() : syncAll();
+  toast('同步配置已保存');
 }
 
 // ---- 图片懒加载
@@ -1281,6 +1472,8 @@ function initEvents() {
   };
   $('#btnExportNotes').onclick = exportNotes;
   $('#btnImportNotes').onclick = importNotes;
+  $('#btnSync').onclick = syncAll;
+  $('#btnSyncNotes').onclick = syncBook;
 
   const seg = (id, fn) => {
     document.getElementById(id).addEventListener('click', (e) => {
@@ -1385,6 +1578,8 @@ function initEvents() {
 
   // 电脑上：方向键 / 空格 / PageUp / PageDown / Home / End 翻页
   window.addEventListener('keydown', (e) => {
+    // 同步弹层书架上也能开，得排在下面两个早退之前（阅读器藏着 / 焦点在输入框里）
+    if (e.key === 'Escape' && !$('#syncDlg').classList.contains('hidden')) return closeSyncDlg();
     if ($('#reader').classList.contains('hidden')) return;
     if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -1499,6 +1694,19 @@ function initEvents() {
     }
   });
 
+  // 同步配置
+  const sdlg = $('#syncDlg');
+  sdlg.addEventListener('click', (e) => {
+    if (e.target === sdlg) return closeSyncDlg();
+    const b = e.target.closest('button');
+    if (!b) return;
+    const act = b.dataset.act;
+    if (act === 'test') testSyncDlg();
+    else if (act === 'save') saveSyncDlg(false);
+    else if (act === 'sync') saveSyncDlg(true);
+    else closeSyncDlg();
+  });
+
   initViewer();
 }
 
@@ -1527,6 +1735,10 @@ async function backToShelf() {
 
 // 给安卓壳用：返回键
 window.appBack = function () {
+  if (!$('#syncDlg').classList.contains('hidden')) {
+    closeSyncDlg();
+    return true;
+  }
   if (!$('#noteDlg').classList.contains('hidden')) {
     closeNoteDlg();
     return true;
@@ -1578,7 +1790,7 @@ window.onNotesSaved = function (ok, name) {
 };
 
 // 调试/测试用：把内部状态挂出来
-window.__readin = { S, PG, goPage, layoutPaging, applyPaging, selInfo, updateSel, addNote, openNoteDlg, closeNoteDlg, saveNoteDlg, setTab, hideSelBar, hideNotePop, openNotePop, rerenderBlock, rerenderBlocks, exportNotes, importNotes, applyNotesFile, nio };
+window.__readin = { S, PG, goPage, layoutPaging, applyPaging, selInfo, updateSel, addNote, setNoteColor, removeNote, openNoteDlg, closeNoteDlg, saveNoteDlg, setTab, hideSelBar, hideNotePop, openNotePop, rerenderBlock, rerenderBlocks, exportNotes, importNotes, applyNotesFile, openBook, backToShelf, nio, gs, sync, syncAll, syncBook, syncCfg, openSyncDlg, closeSyncDlg, saveSyncDlg, testSyncDlg };
 
 // ------------------------------------------------------------------ 启动
 (async function main() {
