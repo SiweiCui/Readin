@@ -65,6 +65,7 @@ run e2e_notesio  tools/e2e_notesio.mjs  "$PDF"
 run test_plansync tools/test_plansync.mjs
 run e2e_sync     tools/e2e_sync.mjs     "$PDF"
 run e2e_drive    tools/e2e_drive.mjs    "$PDF"
+run e2e_github_books tools/e2e_github_books.mjs "$PDF"
 run e2e_progress tools/e2e_progress.mjs "$PDF"
 run e2e_mono     tools/e2e_mono.mjs
 run e2e_scan     tools/e2e_scan.mjs

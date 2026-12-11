@@ -199,6 +199,21 @@ async function ackOffset(session, total) {
   return { done: false, ack: 0 };
 }
 
+function bookMeta(book, hash, size) {
+  return {
+    format: 'readin-book',
+    version: 1,
+    hash,
+    title: String(book.title == null ? '' : book.title).replace(/\s+/g, ' ').trim().slice(0, 300) || '未命名',
+    kind: book.kind || 'auto',
+    pages: Number(book.pages) || 0,
+    stats: book.stats || {},
+    parserVersion: Number(book.parserVersion) || 0,
+    size,
+    addedAt: Number(book.addedAt) || Date.now(),
+  };
+}
+
 /**
  * 上传一本原 PDF。已经有了（同一个 sha256）就直接返回远端那条，不重复占空间。
  * onProgress(sent, total) 用来画进度条。
@@ -211,19 +226,8 @@ export async function uploadBook(ctx, book, onProgress) {
   const existing = await findBook(ctx, hash);
   if (existing) return { ...existing, existing: true };
   const folderId = await ensureFolder(ctx);
-  const parserVersion = Number(book.parserVersion) || 0;
-  const meta = {
-    format: 'readin-book',
-    version: 1,
-    hash,
-    title: String(book.title || '未命名').slice(0, 300),
-    kind: book.kind || 'auto',
-    pages: Number(book.pages) || 0,
-    stats: book.stats || {},
-    parserVersion,
-    size: total,
-    addedAt: Number(book.addedAt) || Date.now(),
-  };
+  const meta = bookMeta(book, hash, total);
+  const parserVersion = meta.parserVersion;
   const init = await call(ctx, `${base(ctx.cfg)}/upload/drive/v3/files?uploadType=resumable&fields=id,name,size,modifiedTime,description,appProperties`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json; charset=UTF-8' },
@@ -298,6 +302,31 @@ export async function uploadBook(ctx, book, onProgress) {
     if (onProgress) onProgress(off, total);
   }
   throw new DriveError('network', '上传没有完成，再试一次');
+}
+
+/**
+ * 只改云端文件的显示名和 description 里的书名；PDF 内容和 appProperties（认书指纹）不动。
+ * item 只要 fileId 即可，其余字段用本机 meta 补。
+ */
+export async function renameBook(ctx, item, book) {
+  const id = String((item && item.fileId) || '');
+  if (!id) throw new DriveError('validation', '不知道这本书的云端文件 ID，改不了书名');
+  const hash = String(book.hash || item.hash || '').toLowerCase();
+  const meta = bookMeta(book, hash, Number(book.size) || Number(item.size) || 0);
+  const fields = 'id,name,size,modifiedTime,description,appProperties';
+  const r = await call(ctx, `${base(ctx.cfg)}/drive/v3/files/${encodeURIComponent(id)}?fields=${encodeURIComponent(fields)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+    body: JSON.stringify({ name: safeName(meta.title), description: JSON.stringify(meta) }),
+  });
+  const d = await r.json().catch(() => ({}));
+  return {
+    ...item,
+    name: d.name || safeName(meta.title),
+    title: meta.title,
+    description: meta,
+    modifiedAt: Date.parse(d.modifiedTime) || item.modifiedAt || Date.now(),
+  };
 }
 
 /** 下载一本原 PDF，分块 Range 取，边下边校验 sha256 */

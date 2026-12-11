@@ -71,7 +71,8 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .book-sub { font-size: 12.5px; color: var(--muted); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .book-bar { height: 3px; border-radius: 2px; background: var(--rule); margin-top: 8px; overflow: hidden; }
 .book-bar i { display: block; height: 100%; background: var(--accent); width: 0; }
-.book-del { color: var(--muted); padding: 8px; font-size: 18px; }
+.book-edit, .book-del { color: var(--muted); padding: 8px; font-size: 18px; }
+.book-edit { font-size: 16px; }
 .book-cloud { color: var(--muted); padding: 8px; font-size: 17px; line-height: 1; opacity: .55; }
 .book-cloud.on { color: var(--accent); opacity: 1; }
 .book-cloud.off { opacity: .28; }
@@ -334,8 +335,13 @@ body.no-comments .anno { display: none; }
 .dlg-note { font-size: 13px; color: var(--muted); line-height: 1.55; margin-top: 10px; min-height: 20px; }
 .dlg-note.err { color: #e5484d; }
 
-/* Google Drive 书库 */
+/* 云书架：GitHub / Google Drive */
 .drive-box { max-height: 88vh; overflow-y: auto; }
+/* 「GitHub 设置」是从云书架里叠开来的，必须盖在它上面 */
+#syncDlg { z-index: 80; }
+.cloud-tabs { display: flex; background: var(--card); border-radius: 10px; padding: 3px; gap: 3px; margin: 2px 0 12px; }
+.cloud-tabs button { flex: 1; padding: 9px 4px; border-radius: 8px; font-size: 14.5px; color: var(--muted); }
+.cloud-tabs button.on { background: var(--bg); color: var(--fg); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
 .drive-status { font-size: 13px; color: var(--muted); margin: 2px 0 2px; }
 .drive-status.ok { color: var(--accent); }
 .drive-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }

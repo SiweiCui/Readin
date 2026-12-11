@@ -227,6 +227,19 @@
   </div>
 </div>
 
+<!-- ============ 修改书名 ============ -->
+<div id="renameDlg" class="dlg hidden">
+  <div class="dlg-box">
+    <div class="dlg-title">修改书名</div>
+    <label class="fld"><span>书名</span><input id="renameInput" type="text" maxlength="200" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <div id="renameNote" class="dlg-note">只改显示的书名；已经上传到云端的书会一起改名，原 PDF 不动。</div>
+    <div class="dlg-row">
+      <button class="txt-btn" data-act="cancel">取消</button>
+      <button class="txt-btn primary" data-act="save">保存</button>
+    </div>
+  </div>
+</div>
+
 <!-- ============ 同步配置 ============ -->
 <div id="syncDlg" class="dlg hidden">
   <div class="dlg-box sync-box">
@@ -246,27 +259,51 @@
   </div>
 </div>
 
-<!-- ============ Google Drive 书库 ============ -->
+<!-- ============ 云书架：GitHub / Google Drive ============ -->
 <div id="driveDlg" class="dlg hidden">
   <div class="dlg-box drive-box">
-    <div class="dlg-title">Google Drive 书库</div>
-    <div id="driveStatus" class="drive-status">还没有连接</div>
-    <div id="driveDisconnected" class="dlg-note">
-      在 Google Cloud Console 建一个 OAuth 客户端（类型选「TVs and Limited Input devices」），启用 Google Drive API，把 Client ID 和 secret 填在下面。Readin 只申请 drive.file 权限：只能看到它自己传到 Drive 的文件，不会碰你其他的文件。
+    <div class="dlg-title">云书架</div>
+    <div id="cloudTabs" class="cloud-tabs">
+      <button data-cloud="github">GitHub</button>
+      <button data-cloud="drive">Google Drive</button>
     </div>
-    <label class="fld"><span>ID</span><input id="driveClientId" type="text" placeholder="xxxxx.apps.googleusercontent.com" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
-    <label class="fld"><span>Secret</span><input id="driveClientSecret" type="password" placeholder="GOCSPX-…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
-    <div id="driveConnected" class="hidden">
-      <div class="drive-actions">
-        <button class="txt-btn" data-act="refresh">刷新</button>
-        <button class="txt-btn" data-act="uploadAll">上传全部</button>
-        <button class="txt-btn danger" data-act="disconnect">断开</button>
+
+    <div id="ghBookPane">
+      <div id="ghBookStatus" class="drive-status">还没有配置 GitHub 仓库</div>
+      <div class="dlg-note">
+        书会传到批注同步用的那个私仓：<code>&lt;前缀&gt;/library/</code> 下每本一个 PDF 加一个说明 JSON。
+        GitHub 单文件上限 100 MB，这里卡在 50 MB——上传要把整本书塞进一次请求，更大的书请用 Google Drive。
       </div>
-      <div id="driveList" class="cloud-list"></div>
+      <div class="drive-actions">
+        <button class="txt-btn" data-act="ghRefresh">刷新</button>
+        <button class="txt-btn" data-act="ghUploadAll">上传全部</button>
+        <button class="txt-btn" data-act="ghConfig">仓库设置</button>
+      </div>
+      <div id="ghBookList" class="cloud-list"></div>
+      <div id="ghBookNote" class="dlg-note"></div>
     </div>
-    <div id="driveNote" class="dlg-note"></div>
+
+    <div id="drivePane">
+      <div id="driveStatus" class="drive-status">还没有连接</div>
+      <div id="driveDisconnected" class="dlg-note">
+        在 Google Cloud Console 建一个 OAuth 客户端（类型选「TVs and Limited Input devices」），启用 Google Drive API，把 Client ID 和 secret 填在下面。Readin 只申请 drive.file 权限：只能看到它自己传到 Drive 的文件，不会碰你其他的文件。
+      </div>
+      <label class="fld"><span>ID</span><input id="driveClientId" type="text" placeholder="xxxxx.apps.googleusercontent.com" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+      <label class="fld"><span>Secret</span><input id="driveClientSecret" type="password" placeholder="GOCSPX-…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+      <div id="driveConnected" class="hidden">
+        <div class="drive-actions">
+          <button class="txt-btn" data-act="refresh">刷新</button>
+          <button class="txt-btn" data-act="uploadAll">上传全部</button>
+          <button class="txt-btn danger" data-act="disconnect">断开</button>
+        </div>
+        <div id="driveList" class="cloud-list"></div>
+      </div>
+      <div id="driveNote" class="dlg-note"></div>
+    </div>
+
     <div class="dlg-row">
       <button class="txt-btn" data-act="cancel">关闭</button>
+      <button id="ghConfigFoot" class="txt-btn primary" data-act="ghConfig">GitHub 设置</button>
       <button id="driveConnect" class="txt-btn primary" data-act="connect">连接 Google Drive</button>
     </div>
   </div>

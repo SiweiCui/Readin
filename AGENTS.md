@@ -7,7 +7,7 @@ README.md 是作者写给用户看的，这里不重复。
 
 Readin 把 pdf2zh / BabelDOC 生成的「双语对照」PDF（以及普通单语 PDF）在本地转成
 手机上的电子书界面：解析段落、章节、插图、表格、公式，支持高亮和评论。默认都在设备
-本地；只有用户主动连接 Google Drive 后，原 PDF 才会同步到他自己的 Drive（见下文）。
+本地；只有用户主动连接 GitHub 私仓或 Google Drive 后，原 PDF 才会同步到他自己那边（见下文）。
 
 - 公开仓库：<https://github.com/SiweiCui/Readin>
 - 形态：一套纯静态 Web（`web/`）+ 一个 Android WebView 壳（`android/`）
@@ -27,6 +27,8 @@ web/                浏览器端源码，也是安卓 assets 的来源
   js/db.js          IndexedDB：books / content / images / notes / files
   js/llm.js         多模态复检：OpenAI 兼容 / Anthropic 协议、JSON 解析、修改规范化
   js/notesio.js     批注导出 / 导入：格式、按摘录重定位、合并（纯函数，不碰 DOM / db）
+  js/gitsync.js     GitHub Contents API 的 fetch 封装：文本 / 二进制读写、blob 下载
+  js/ghbooks.js     GitHub 书库：library/ 下的 PDF + 说明 JSON、列举、上传、下载、删除
   js/drive.js       Google Drive 书库：列举 / 分块上传 / Range 下载 / 删除
   js/driveauth.js   OAuth device flow + refresh token
   js/hash.js        SHA-256 文件指纹、字节数格式化
@@ -35,7 +37,8 @@ tools/
   make_fixtures.mjs 生成端到端用的样本 PDF（Chromium 打印）
   make_scan_fixture.mjs 生成影印版样本：整页位图 + 不可见 OCR 文字层
   fixtures/         入库的样本：dual.compare.pdf / mono-zh.pdf / mono-en.pdf / scan.ocr.pdf / code.pdf
-  e2e_*.mjs         端到端检查，含 e2e_code.mjs（代码/公式）和 e2e_ai.mjs（假模型）
+  e2e_*.mjs         端到端检查，含 e2e_code.mjs（代码/公式）、e2e_ai.mjs（假模型）、
+                    e2e_github_books.mjs（假 GitHub 书库）
   chk_boxes.mjs     乱码方框检查（私用区字符、替换字符）
   convert_cli.mjs   在 node 里跑解析器，对着基准数据验证用
   package.json      esbuild / pdfjs-dist / playwright-core / katex
@@ -131,9 +134,51 @@ build_apk.sh        发版：打包 web → 端到端 → 构建签名 APK → �
   内容读进内存后由 `Android.takeNotes()` 同步交给页面（不进 `evaluateJavascript`，大文件不用转义）。
 - 端到端：`tools/e2e_notesio.mjs`——A 导出 → 空设备 B 导入 → 位置全错的 C 仍然落回原块。
 
+## 云书架后端（GitHub / Google Drive）
+
+原 PDF 有两个存放处，用户二选一，云书架弹层（`#driveDlg`，标题「云书架」）里是两个页签。
+没手动选过时：`S.settings.drive` 里有 clientId 或 refreshToken 就用 Drive（照顾老用户），
+否则默认 GitHub；这个判断在 `app.js` 的 `cloudKind()`。`S.settings.cloud` 只在用户点页签、
+连上 Drive、或保存 GitHub 设置时写死。批注同步仍然永远走 GitHub，和书库后端无关。
+
+GitHub 和 Drive 的书籍元数据分开记：`meta.github` 和 `meta.drive` 各自有 hash / 路径，
+同一本书可以两个后端都传；书架上的 ☁ 按当前后端上传，已经传过的地方 title 里会列出来。
+
+书名在书架上点 ✎ 修改（`#renameDlg`）：只改 `meta.title`，不重新解析、不动原 PDF。已经
+传过云端的书会顺手更新 GitHub 说明文件里的 title / Drive 文件的 name 和 description；
+云端更新失败只提示，不回滚本机。从云端下载时 `importPdf` 优先用云端的 title，否则改过的
+书名会被正文里的大标题覆盖。
+
+## 书怎么跨设备搬（GitHub，`web/js/ghbooks.js`）
+
+GitHub 书库复用批注同步的仓库 / Token / 前缀（`syncCfg()`），默认在
+`readin-notes/library/` 下。只在用户明确配置并点上传后才走网络。
+
+- **目录布局**：`<prefix>/library/<sha256>.pdf` 放原 PDF，同名的 `.json` 放说明
+  （format / version / hash / title / kind / pages / stats / parserVersion / size / addedAt）。
+  文件名只用原 PDF 的 sha256，改名、换书名都不影响认书；也不和 `<prefix>/books/` 的批注
+  JSON 混在一起。先传 PDF 再写说明文件，列表只认「两份都在」的书，避免半截上传。
+- **读 API**：说明文件走 Contents API。PDF 超过 1 MB 时 Contents API 会回
+  `encoding: "none"`（只给 sha），这时 `gitsync.getFileBytes()` 再走
+  `GET /git/blobs/<sha>` 取 base64 内容；内联 base64 和换行两种都要能解。
+- **写 API**：二进制也用 Contents API 的 base64 JSON（`putFileBytes`），没有分块 / 断点续传，
+  进度只有起点和终点。GitHub 单文件上限 100 MB，但 base64 后请求体更大、手机内存也吃紧，
+  `ghbooks.MAX_BYTES` 卡在 50 MB；更大的书应该用 Drive。GitHub 自己也会在 50 MB 时警告，
+  仓库还会越来越大。
+- **去重**：上传前同时查 `.pdf` 和 `.json`；都在且说明里的 hash 对得上就直接返回
+  `existing:true`，不产生任何 PUT。`meta.github = {path, hash, name, size, uploadedAt}`。
+- **改名**：`ghbooks.renameBook()` 只重写同名 `.json` 里的 title，PDF、路径、sha256
+  都不变；云端没有说明文件时返回 null，本机改名照常成功。
+- **删除**：先删说明文件再删 PDF，只动远端；本机的书、批注、原 PDF 都不动，
+  meta 里的 `github` 清空。
+- **分支**：和批注同步一样，空仓库带 branch 写会 404，`withBranch()` 会去掉 branch 重试。
+- **端到端**：`tools/e2e_github_books.mjs` 起一个假 GitHub（真 CORS / 预检、真 git blob sha、
+  PDF 的 Contents API 一律回 `encoding:"none"` 逼客户端走 blob 接口），两台设备走完
+  配置 → 上传 → 列举 → 去重 → 改名 → 下载 → 删除，还检查 GitHub / Drive 页签互不干扰。
+
 ## 书怎么跨设备搬（Google Drive，`web/js/drive.js`）
 
-批注用 GitHub 同步，书太大，放 Google Drive。两边都只在用户明确配置后才走网络。
+书太大、或者想在 Drive 里直接看到 PDF，就用这个后端。两边都只在用户明确配置后才走网络。
 
 - **权限**：OAuth device flow + `drive.file`（应用只看得到自己创建的文件），OAuth client
   类型选「TVs and Limited Input devices」。client ID/secret 存本机设置；refresh / access
@@ -153,13 +198,15 @@ build_apk.sh        发版：打包 web → 端到端 → 构建签名 APK → �
 - **本机留不留原 PDF**：没连 Drive 时只存解析结果，省空间；连了 Drive 的书会把原 PDF
   存进 IndexedDB 的 `files` 表（DB v3）。老书没有原 PDF 时，书架上的 ☁ 会让用户补选一次
   （桌面 `<input type=file>`，安卓 `Android.pickSource`），只存文件，不重新解析。
+- **改名**：`drive.renameBook()` 用 PATCH 改文件的 `name` 和 `description`（书名在
+  description 里），`appProperties` 的认书指纹不动。
 - **删除**：云书架的「删除」只删 Drive 上的文件；本机的书、批注和原 PDF 都不动，meta
   里的 `drive` 清空。
 - **授权过期**：access token 过期用 refresh token 自动换，只有 refresh token 被撤销才需要
   重新连接。阅读进度目前仍只在本机，进度同步还没做。
 - **端到端**：`tools/e2e_drive.mjs` 起一个假 OAuth + 假 Drive（真 CORS / 预检、真分块、
-  真 Range），两个浏览器上下文当两台设备：A 连上 → 导入 → 上传；B 连上 → 云书架 → 下载
-  → 解析。另有 17 MB 分块、坏字节校验、重复上传、token 刷新、老书补原 PDF。它不碰真
+  真 Range），两个浏览器上下文当两台设备：A 连上 → 导入 → 上传 → 改名；B 连上 → 云书架
+  → 下载 → 解析。另有 17 MB 分块、坏字节校验、重复上传、token 刷新、老书补原 PDF。它不碰真
   Google；真机连接要自己在 Cloud Console 里建 OAuth 客户端。
 
 ## AI 复检（`web/js/llm.js` + `app.js` 的「AI 复检」）

@@ -3,7 +3,8 @@
 //   · A：先连 Drive（device flow：一次 authorization_pending 再成功）→ 导入 PDF → 确认原文件进了本机
 //     → 点 ☁ 上传 → 远端出现一本，sha256 / 标题 / 页数 / appProperties 都对
 //   · A：再用 17 MB 假文件走直接上传，确认 8 MiB 分块 → 3 块；故意改坏远端一个字节，下载必须校验失败
-//   · B：全新设备，连 Drive → 云书架里看到 A 的书 → 下载 → 解析进书架，sourceHash 和 A 一致
+//   · A：改书名后 Drive 文件名和 description 跟着变，PDF 不重传
+//   · B：全新设备，连 Drive → 云书架里看到 A 的书 → 下载 → 解析进书架，sourceHash 和改后的书名都对
 //   · A：重复上传不再新建文件；从云端删除后本机的书还在
 // 用法: node e2e_drive.mjs [pdf路径] [--shots dir]
 import http from 'node:http';
@@ -472,6 +473,24 @@ const s2 = await gstats();
 ok('同一本书再传一次：不新建远端文件', cloudBooks(s2).length === 1 && s2.resumableInits === initsBefore, JSON.stringify({ files: cloudBooks(s2).length, inits: s2.resumableInits, before: initsBefore }));
 ok('提示说已经在云端了', /已经在云端/.test(await A.textContent('#toast')), await A.textContent('#toast'));
 
+// 改书名：本机生效，Drive 的文件名和 description 跟着改，PDF 不重传
+const editedTitle = 'Drive 改过名的书';
+await A.click('#bookList .book-edit');
+await A.waitForSelector('#renameDlg:not(.hidden)');
+await A.fill('#renameInput', editedTitle);
+await A.click('#renameDlg [data-act=save]');
+await A.waitForFunction(() => document.querySelector('#renameDlg').classList.contains('hidden'));
+await A.waitForFunction((t) => document.querySelector('#bookList .book-name').textContent === t, editedTitle);
+let sRenamed = await gstats();
+for (let i = 0; i < 50 && !(cloudBooks(sRenamed)[0] && cloudBooks(sRenamed)[0].name === editedTitle + '.pdf'); i++) {
+  await new Promise((r) => setTimeout(r, 100));
+  sRenamed = await gstats();
+}
+const bRenamed = cloudBooks(sRenamed)[0] || {};
+ok('Drive 云端文件名改成新书名', bRenamed.name === editedTitle + '.pdf', bRenamed.name);
+ok('Drive description 里的书名也改了，认书指纹不变', JSON.parse(bRenamed.description || '{}').title === editedTitle && bRenamed.appProperties.readinHash === metaA.sourceHash, bRenamed.description);
+ok('改名没有重传 PDF', sRenamed.resumableInits === initsBefore, JSON.stringify({ inits: sRenamed.resumableInits, before: initsBefore }));
+
 // 打开云书架，应该显示「已在书架」
 await A.click('#btnDrive');
 await A.waitForSelector('#driveDlg:not(.hidden)');
@@ -525,7 +544,7 @@ const connB = await connectDevice(B);
 ok('B 用同一套 client 连上 Drive', connB.code === 'TEST-CODE');
 await B.waitForSelector('#driveList .cloud-item', { timeout: 30000 });
 const remoteText = await B.textContent('#driveList .cloud-item');
-ok('B 的云书架看到 A 上传的那本', remoteText.includes(metaA.title) && remoteText.includes('下载'), remoteText);
+ok('B 的云书架看到 A 上传的那本', remoteText.includes(editedTitle) && remoteText.includes('下载'), remoteText);
 const rangeBefore = (await gstats()).rangeGets;
 await B.click('#driveList .cloud-item [data-download]');
 await B.waitForSelector('#reader:not(.hidden)', { timeout: 300000 });
@@ -538,7 +557,8 @@ ok('B 下载后解出同一本书的 sha256', metaB.sourceHash === metaA.sourceH
 ok('B 下载时走了 Range 分块', (await gstats()).rangeGets > rangeBefore, JSON.stringify({ before: rangeBefore, after: (await gstats()).rangeGets }));
 ok('B 也把原 PDF 留在本机了', storedB.hasFile && storedB.fileSize === metaA.sourceSize, JSON.stringify({ hasFile: storedB.hasFile, size: storedB.fileSize }));
 ok('B 的 meta 直接记下云端 fileId（下载导入不用再查一次）', metaB.drive && metaB.drive.fileId === b1[0].id, JSON.stringify(metaB.drive));
-ok('B 的书名 / 块数和 A 一致', metaB.title === metaA.title && metaB.blockCount === metaA.blockCount, JSON.stringify({ title: metaB.title, blocks: metaB.blockCount, aBlocks: metaA.blockCount }));
+ok('B 的书名 / 块数和 A 一致', metaB.title === editedTitle && metaB.blockCount === metaA.blockCount, JSON.stringify({ title: metaB.title, blocks: metaB.blockCount, aBlocks: metaA.blockCount }));
+ok('B 没有用正文大标题覆盖 Drive 上改过的书名', metaB.title !== metaA.title, JSON.stringify({ local: metaB.title, heading: metaA.title }));
 
 // access_token 过期：不该要求用户重新授权，refresh_token 换一张新的接着用
 const refreshBefore = (await gstats()).refreshCalls;

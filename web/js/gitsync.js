@@ -80,10 +80,41 @@ export function encodeBase64Utf8(str) {
 }
 
 export function decodeBase64Utf8(b64) {
-  const bin = atob(String(b64 || '').replace(/\s+/g, '')); // GitHub 每 60 个字符插一个换行
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return new TextDecoder().decode(out);
+  return new TextDecoder().decode(decodeBase64Bytes(b64));
+}
+
+/** 二进制 base64。分块 btoa，块长取 3 的倍数；大 PDF 别把整个二进制串拼进一个字符串。 */
+export function encodeBase64Bytes(bytes) {
+  const CH = 0x7ffe; // 32766，能被 3 整除
+  const parts = [];
+  for (let i = 0; i < bytes.length; i += CH) {
+    const sub = bytes.subarray(i, Math.min(i + CH, bytes.length));
+    parts.push(btoa(String.fromCharCode.apply(null, sub)));
+  }
+  return parts.join('');
+}
+
+/** 解码二进制 base64。GitHub 每 60 个字符插一个换行，先去掉空白。 */
+export function decodeBase64Bytes(b64) {
+  const s = String(b64 || '').replace(/\s+/g, '');
+  if (!s) return new Uint8Array(0);
+  const CH = 0x8000; // 32768 个 base64 字符，能被 4 整除
+  const chunks = [];
+  let total = 0;
+  for (let i = 0; i < s.length; i += CH) {
+    const bin = atob(s.slice(i, i + CH));
+    const u = new Uint8Array(bin.length);
+    for (let j = 0; j < bin.length; j++) u[j] = bin.charCodeAt(j);
+    chunks.push(u);
+    total += u.length;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const u of chunks) {
+    out.set(u, off);
+    off += u.length;
+  }
+  return out;
 }
 
 function encPath(path) {
@@ -108,6 +139,9 @@ function errorFor(res, data) {
   }
   if (res.status === 404) return new GhError('notfound', '仓库或路径不存在');
   if (res.status === 409) return new GhError('conflict', '远端文件刚被改过');
+  if (res.status === 413 || /too large|content is too large|maximum.*size/i.test(msg)) {
+    return new GhError('toolarge', 'GitHub 不接受这个大小的文件（单文件上限 100 MB）');
+  }
   if (res.status === 422) return new GhError('validation', msg ? 'GitHub 不接受这次写入：' + msg : 'GitHub 不接受这次写入');
   if (res.status >= 500) return new GhError('server', 'GitHub 那边出错了，过一会儿再试');
   return new GhError('other', msg || 'GitHub 返回 ' + res.status);
@@ -211,6 +245,49 @@ export async function getFile(cfg, path) {
   return { sha: d.sha || '', size: Number(d.size) || 0, text };
 }
 
+/** 只读文件的元信息（sha / 大小），不下载内容。文件不存在返回 null。 */
+export async function getEntry(cfg, path) {
+  let d;
+  try {
+    d = await request(cfg, 'GET', '/contents/' + encPath(path) + refQuery(cfg));
+  } catch (e) {
+    if (e.kind === 'notfound') return null;
+    throw e;
+  }
+  if (!d || Array.isArray(d) || d.type === 'dir') return null;
+  return { path: d.path || path, sha: d.sha || '', size: Number(d.size) || 0, type: d.type || 'file' };
+}
+
+/**
+ * 读二进制文件。Contents API 对超过 1 MB 的文件只回 encoding: "none"，
+ * 这时用 Git Data API 的 blob 接口按 sha 取（上限同样是 100 MB）。
+ */
+export async function getFileBytes(cfg, path) {
+  let d;
+  try {
+    d = await request(cfg, 'GET', '/contents/' + encPath(path) + refQuery(cfg));
+  } catch (e) {
+    if (e.kind === 'notfound') return null;
+    throw e;
+  }
+  if (!d || d.type === 'dir') throw new GhError('parse', '这个路径上不是文件');
+  if (d.encoding === 'base64' && typeof d.content === 'string') {
+    return { sha: d.sha || '', size: Number(d.size) || 0, bytes: decodeBase64Bytes(d.content) };
+  }
+  if (!d.sha) throw new GhError('parse', '远端文件的内容读不出来');
+  let b;
+  try {
+    b = await request(cfg, 'GET', '/git/blobs/' + encodeURIComponent(d.sha));
+  } catch (e) {
+    if (e.kind === 'notfound') throw new GhError('toolarge', '这个文件超过 100 MB，Readin 读不了');
+    throw e;
+  }
+  if (!b || b.encoding !== 'base64' || typeof b.content !== 'string') {
+    throw new GhError('toolarge', '这个文件太大，Readin 读不了');
+  }
+  return { sha: d.sha, size: Number(d.size) || 0, bytes: decodeBase64Bytes(b.content) };
+}
+
 /** 写文件。o.branch 传 '' 表示不带 branch（用默认分支）。返回新 sha。 */
 export async function putFile(cfg, path, o) {
   const body = { message: o.message, content: encodeBase64Utf8(o.text) };
@@ -227,6 +304,36 @@ export async function putFile(cfg, path, o) {
     throw e;
   }
   return { sha: (d && d.content && d.content.sha) || '' };
+}
+
+/** 写二进制文件（PDF）。o.branch 传 '' 表示不带 branch。返回新 sha。 */
+export async function putFileBytes(cfg, path, o) {
+  const body = { message: o.message, content: encodeBase64Bytes(o.bytes) };
+  if (o.sha) body.sha = o.sha;
+  const branch = o.branch === undefined ? cfg.branch : o.branch;
+  if (branch) body.branch = branch;
+  let d;
+  try {
+    d = await request(cfg, 'PUT', '/contents/' + encPath(path), body);
+  } catch (e) {
+    if (e.kind === 'notfound') throw new GhError('nobranch', '分支不存在——检查一下分支名，或者把「分支」这一栏清空用默认分支');
+    throw e;
+  }
+  return { sha: (d && d.content && d.content.sha) || '' };
+}
+
+/** 删除一个文件。o.sha 必须是当前文件的 blob sha；不存在当成功。 */
+export async function deleteFile(cfg, path, o = {}) {
+  const body = { message: o.message || 'readin: 删除文件' };
+  if (o.sha) body.sha = o.sha;
+  const branch = o.branch === undefined ? cfg.branch : o.branch;
+  if (branch) body.branch = branch;
+  try {
+    await request(cfg, 'DELETE', '/contents/' + encPath(path), body);
+  } catch (e) {
+    if (e.kind === 'notfound') return;
+    throw e;
+  }
 }
 
 /** 配置弹层里的「测试连接」：看一眼仓库、能不能写、已经有多少份批注文件 */

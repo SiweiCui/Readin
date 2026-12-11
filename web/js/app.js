@@ -8,6 +8,7 @@ import * as gs from './gitsync.js';
 import * as sync from './sync.js';
 import * as drive from './drive.js';
 import * as driveauth from './driveauth.js';
+import * as ghbooks from './ghbooks.js';
 import * as llm from './llm.js';
 import { sha256Hex, formatBytes } from './hash.js';
 
@@ -53,6 +54,7 @@ const DEF = {
   en: 0.92,
   paging: 'scroll',
   comments: true,
+  cloud: '', // 书库后端：'' 自动选 / 'github' / 'drive'
   sync: { owner: '', repo: '', branch: '', prefix: 'readin-notes', apiBase: 'https://api.github.com', token: '' },
   drive: {
     clientId: '',
@@ -169,12 +171,27 @@ async function renderShelf() {
     parts.push(`已读 ${pct}%`);
     meta.querySelector('.book-sub').textContent = parts.join(' · ');
     const cloud = document.createElement('button');
-    cloud.className = 'book-cloud' + (b.drive && b.drive.fileId ? ' on' : b.hasSource ? '' : ' off');
+    const places = [];
+    if (b.github && b.github.path) places.push('GitHub');
+    if (b.drive && b.drive.fileId) places.push('Google Drive');
+    cloud.className = 'book-cloud' + (places.length ? ' on' : b.hasSource ? '' : ' off');
     cloud.textContent = '☁';
-    cloud.title = b.drive && b.drive.fileId ? '已上传到 Google Drive' : b.hasSource ? '上传到 Google Drive' : '需要原始 PDF 才能上传';
+    cloud.title = places.length
+      ? `已上传到 ${places.join(' 和 ')}`
+      : b.hasSource
+        ? `上传到${cloudKindLabel(cloudKind())}`
+        : '需要原始 PDF 才能上传';
     cloud.onclick = (ev) => {
       ev.stopPropagation();
       onCloudBook(b);
+    };
+    const edit = document.createElement('button');
+    edit.className = 'book-edit';
+    edit.textContent = '✎';
+    edit.title = '修改书名';
+    edit.onclick = (ev) => {
+      ev.stopPropagation();
+      openRenameDlg(b);
     };
     const del = document.createElement('button');
     del.className = 'book-del';
@@ -185,7 +202,7 @@ async function renderShelf() {
       await db.deleteBook(b.id);
       renderShelf();
     };
-    el.append(cover, meta, cloud, del);
+    el.append(cover, meta, edit, cloud, del);
     el.onclick = () => openBook(b.id);
     list.appendChild(el);
   }
@@ -262,7 +279,7 @@ async function importPdf(source) {
     // 原 PDF 的 sha256 就是云端认书的键：同名不同文件、同文件改了名都靠它区分
     let sourceHash = '';
     try {
-      sourceHash = (source.drive && source.drive.hash) || (await sha256Hex(data));
+      sourceHash = (source.drive && source.drive.hash) || (source.github && source.github.hash) || (await sha256Hex(data));
     } catch (e) {
       console.warn('计算文件指纹失败，这本书暂时不能云同步：', e && e.message);
     }
@@ -270,7 +287,7 @@ async function importPdf(source) {
     // pdf.js 可能把 data 的 buffer 转移给 worker：openPdf 之后 data 会变成空数组，
     // 再 new Blob([data]) 就只剩 0 字节了。要存的原文件必须在 openPdf 之前就交给 Blob。
     let sourceBlob = null;
-    if (sourceHash && (source.drive || driveConnected())) {
+    if (sourceHash && (source.drive || source.github || cloudConfigured())) {
       try {
         sourceBlob = new Blob([data], { type: 'application/pdf' });
       } catch (e) {
@@ -326,7 +343,8 @@ async function importPdf(source) {
     const flat = [];
     for (const ch of book.chapters) for (const b of ch.blocks) flat.push(b);
     const fingerprint = nio.bookFingerprint(flat);
-    // 书名优先用正文里字号最大的那条，文件名（xxx_compress.compare）太丑
+    // 书名优先用云端元数据里的（用户可能改过），其次正文里字号最大的那条，
+    // 文件名（xxx_compress.compare）太丑放最后
     const firstCh = book.chapters[0];
     const cand = firstCh
       ? firstCh.blocks
@@ -337,9 +355,10 @@ async function importPdf(source) {
           })
           .sort((a, b) => (b.size || 0) - (a.size || 0))
       : [];
-    const title = (cand[0] && (cand[0].en || cand[0].zh)) || book.title || source.name || '未命名';
+    const cloudTitle = source.title ? String(source.title).trim().slice(0, 200) : '';
+    const title = cloudTitle || (cand[0] && (cand[0].en || cand[0].zh)) || book.title || source.name || '未命名';
 
-    // 只有连了 Google Drive 才留原 PDF：不留的话本机只存解析结果，省一大半空间。
+    // 配了云书架（GitHub 或 Drive）才留原 PDF：不留的话本机只存解析结果，省一大半空间。
     // 从云端下载回来的书一定要留，否则下次想再上传/重解析就没源文件了。
     let hasSource = false;
     if (sourceBlob) {
@@ -382,6 +401,15 @@ async function importPdf(source) {
         uploadedAt: Date.now(),
       };
     }
+    if (source.github && source.github.path) {
+      meta.github = {
+        path: source.github.path,
+        hash: source.github.hash || sourceHash,
+        name: source.github.name || '',
+        size: source.github.size || sourceSize,
+        uploadedAt: Date.now(),
+      };
+    }
     await db.putBook(meta);
     await closePdf(doc);
     doc = null;
@@ -397,6 +425,84 @@ async function importPdf(source) {
       toast('转换失败：' + (e && e.message ? e.message : e), 4000);
     }
   }
+}
+
+// ------------------------------------------------------------------ 修改书名
+// 自动解析出来的书名偶尔是页眉、文件名的残留；改名只动 meta.title（以及云端的说明），
+// 不重新解析，也不碰原 PDF。
+let renameId = null;
+
+function openRenameDlg(b) {
+  if (!b) return;
+  renameId = b.id;
+  const inp = $('#renameInput');
+  inp.value = b.title || '';
+  $('#renameNote').textContent =
+    b.github || b.drive
+      ? '保存后会一起更新已上传云端的书名；原 PDF 和指纹都不动。'
+      : '只改显示的书名；之后上传到云端时会用新名字。';
+  $('#renameDlg').classList.remove('hidden');
+  setTimeout(() => {
+    inp.focus();
+    inp.select();
+  }, 30);
+}
+
+function closeRenameDlg() {
+  $('#renameDlg').classList.add('hidden');
+  renameId = null;
+}
+
+async function saveRenameDlg() {
+  const id = renameId;
+  if (!id) return;
+  const title = $('#renameInput').value.replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (!title) return toast('书名不能为空');
+  closeRenameDlg();
+  const b = await db.getBook(id);
+  if (!b || title === b.title) return;
+  await patchBookMeta(id, { title });
+  if (S.meta && S.meta.id === id) {
+    S.meta.title = title;
+    $('#bookTitle').textContent = title;
+  }
+  renderShelf();
+  toast('已改名');
+  // 云端更新是尽力而为：离线 / 仓库没权限时本机已经改好了，单独提示，不回滚
+  renameCloud(b, title).catch((e) => console.warn('云端书名没有更新成功：', e && e.message ? e.message : e));
+}
+
+async function renameCloud(b, title) {
+  const fails = [];
+  if (b.github && b.github.path) {
+    const cfg = githubBookCfg();
+    if (cfg) {
+      try {
+        const r = await ghbooks.renameBook(cfg, b.github, title);
+        if (r) await patchBookMeta(b.id, { github: Object.assign({}, b.github, { name: r.name || b.github.name }) });
+      } catch (e) {
+        fails.push('GitHub：' + ghbooks.describeError(e));
+      }
+    }
+  }
+  if (b.drive && b.drive.fileId && driveConnected()) {
+    try {
+      const r = await drive.renameBook(driveCtx(), b.drive, {
+        title,
+        hash: b.sourceHash || b.drive.hash || '',
+        kind: b.kind || 'auto',
+        pages: (b.stats && b.stats.pages) || 0,
+        stats: b.stats || {},
+        parserVersion: b.parserVersion || PARSER_VERSION,
+        addedAt: b.addedAt || Date.now(),
+        size: b.sourceSize || 0,
+      });
+      if (r) await patchBookMeta(b.id, { drive: Object.assign({}, b.drive, { name: r.name || b.drive.name }) });
+    } catch (e) {
+      fails.push('Google Drive：' + drive.describeError(e));
+    }
+  }
+  if (fails.length) toast('本机已改名，云端更新失败——' + fails.join('；'), 6000);
 }
 
 /** 比较中英两版图是否像素级相同（纯照片会相同，带翻译标注的不同）。 */
@@ -1300,21 +1406,54 @@ function saveSyncDlg(andSync) {
   saveSettings();
   const after = syncAfter;
   closeSyncDlg();
+  if (after === 'cloud') {
+    S.settings.cloud = 'github';
+    saveSettings();
+    openDriveDlg({ kind: 'github' });
+    const pending = pendingUploadId;
+    pendingUploadId = null;
+    if (pending) uploadLocalBookById(pending);
+    if (!andSync) return toast('GitHub 配置已保存');
+    return syncAll();
+  }
   if (andSync && after) return after === 'book' ? syncBook() : syncAll();
   toast('同步配置已保存');
 }
 
-// ------------------------------------------------------------------ Google Drive 书库
-// 书的原 PDF 存在用户自己的 Drive 里，批注仍然走 GitHub（两条路互不影响）。
-// 认证用 device flow，见 driveauth.js 顶部；这里只管界面和本地库的衔接。
-let driveBusy = false;
+// ------------------------------------------------------------------ 云书架（GitHub / Google Drive）
+// 书的原 PDF 存在用户自己的 GitHub 私仓或 Drive 里，批注始终走 GitHub。
+// 当前后端由 cloudKind() 决定；Drive 认证用 device flow，见 driveauth.js 顶部。
+let cloudBusy = false;
 let driveAuthCtrl = null;
 let driveAuthGen = 0;
 let driveCodeUrl = '';
 let driveCodeText = '';
-let driveListSeq = 0;
+let cloudListSeq = 0;
 let remoteBooks = [];
+let remoteKind = 'drive'; // remoteBooks 属于哪个后端，GitHub / Drive 的列表不能混着用
 let pendingUploadId = null;
+
+function cloudKindLabel(kind) {
+  return kind === 'drive' ? 'Google Drive' : 'GitHub';
+}
+
+/** 书库后端。没手动选过时：配了 Drive 就用 Drive（老用户），否则默认 GitHub。 */
+function cloudKind() {
+  const saved = S.settings && S.settings.cloud;
+  if (saved === 'github' || saved === 'drive') return saved;
+  const d = driveCfg();
+  if (d && (d.refreshToken || d.clientId)) return 'drive';
+  return 'github';
+}
+
+/** GitHub 书库复用批注同步那套仓库 / Token / 前缀。 */
+function githubBookCfg() {
+  return syncCfg();
+}
+
+function cloudConfigured() {
+  return !!(githubBookCfg() || driveConnected());
+}
 
 function driveCfg() {
   const d = (S.settings && S.settings.drive) || {};
@@ -1358,6 +1497,13 @@ function driveNote(msg, isErr) {
   el.classList.toggle('err', !!isErr);
 }
 
+function ghBookNote(msg, isErr) {
+  const el = $('#ghBookNote');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.classList.toggle('err', !!isErr);
+}
+
 function updateDriveDlg() {
   const connected = driveConnected();
   const email = (S.settings.drive && S.settings.drive.email) || '';
@@ -1366,21 +1512,66 @@ function updateDriveDlg() {
   $('#driveConnected').classList.toggle('hidden', !connected);
   $('#driveDisconnected').classList.toggle('hidden', connected);
   $('#driveConnect').textContent = connected ? '重新授权' : '连接 Google Drive';
-  if (!connected) {
+  if (!connected && remoteKind === 'drive') {
     remoteBooks = [];
     $('#driveList').innerHTML = '';
   }
 }
 
+function updateGithubDlg() {
+  const cfg = githubBookCfg();
+  const el = $('#ghBookStatus');
+  if (!el) return;
+  el.textContent = cfg ? `仓库 ${cfg.owner}/${cfg.repo}${cfg.branch ? ' · ' + cfg.branch : ''}` : '还没有配置 GitHub 仓库';
+  el.classList.toggle('ok', !!cfg);
+}
+
+/** 切换书库后端：把选择记到本机设置里，再按新后端刷新列表。 */
+function updateCloudDlg(kind) {
+  const active = kind || cloudKind();
+  for (const b of $('#cloudTabs').querySelectorAll('button')) {
+    b.classList.toggle('on', b.dataset.cloud === active);
+  }
+  $('#ghBookPane').classList.toggle('hidden', active !== 'github');
+  $('#drivePane').classList.toggle('hidden', active !== 'drive');
+  $('#ghConfigFoot').classList.toggle('hidden', active !== 'github');
+  $('#driveConnect').classList.toggle('hidden', active !== 'drive');
+  updateDriveDlg();
+  updateGithubDlg();
+}
+
+function setCloudKind(kind) {
+  if (kind !== 'github' && kind !== 'drive') return;
+  S.settings.cloud = kind;
+  saveSettings();
+  remoteBooks = [];
+  remoteKind = kind;
+  $('#ghBookList').innerHTML = '';
+  $('#driveList').innerHTML = '';
+  ghBookNote('');
+  driveNote('');
+  updateCloudDlg(kind);
+  if (kind === 'github') {
+    if (githubBookCfg()) refreshRemoteList('github');
+    else ghBookNote('还没有配置 GitHub 仓库。点下面的「GitHub 设置」填仓库和 Token。');
+  } else if (driveConnected()) {
+    refreshRemoteList('drive');
+  }
+}
+
 // 只用于「重新打开弹层、马上要显示错误」的场景：刷新会把刚写的错误提示冲掉
-function openDriveDlg({ refresh = true } = {}) {
+function openDriveDlg({ refresh = true, kind = null } = {}) {
   const d = (S.settings && S.settings.drive) || {};
   $('#driveClientId').value = d.clientId || '';
   $('#driveClientSecret').value = d.clientSecret || '';
   driveNote('');
+  ghBookNote('');
   $('#driveDlg').classList.remove('hidden');
-  updateDriveDlg();
-  if (refresh && driveConnected()) refreshRemoteList();
+  const active = kind || cloudKind();
+  updateCloudDlg(active);
+  if (!refresh) return;
+  if (active === 'github' && githubBookCfg()) refreshRemoteList('github');
+  else if (active === 'drive' && driveConnected()) refreshRemoteList('drive');
 }
 
 function closeDriveDlg() {
@@ -1400,7 +1591,7 @@ function readDriveDlg() {
   return { cfg: driveCfg() };
 }
 
-function setDriveProgress(done, total) {
+function setCloudProgress(done, total) {
   if (!total) return;
   const pct = Math.min(100, Math.round((done / total) * 100));
   $('#loadingBar').style.width = pct + '%';
@@ -1432,11 +1623,11 @@ function closeDriveCodeDlg(abort = true) {
 }
 
 async function connectDrive() {
-  if (driveBusy) return;
+  if (cloudBusy) return;
   const r = readDriveDlg();
   if (r.error) return driveNote(r.error, true);
   const ctx = driveCtx();
-  driveBusy = true;
+  cloudBusy = true;
   driveNote('正在向 Google 申请授权代码…');
   try {
     const dev = await driveauth.requestDeviceCode(ctx.cfg);
@@ -1462,14 +1653,15 @@ async function connectDrive() {
       folderId: '', // 重新授权后账号可能换了，缓存的文件夹 id 不能再信
       connectedAt: Date.now(),
     };
+    S.settings.cloud = 'drive'; // 这次是从 Drive 页签连的，之后云书架默认还显示 Drive
     saveSettings();
     closeDriveCodeDlg(false);
-    updateDriveDlg();
-    driveBusy = false; // 下面可能马上要接着上传，别让上传被这个锁挡住
+    updateCloudDlg('drive');
+    cloudBusy = false; // 下面可能马上要接着上传，别让上传被这个锁挡住
     const pending = pendingUploadId;
     pendingUploadId = null;
     toast('已连接 Google Drive');
-    await refreshRemoteList();
+    await refreshRemoteList('drive');
     if (pending) uploadLocalBookById(pending);
   } catch (e) {
     if (e && e.name === 'AbortError') return;
@@ -1480,7 +1672,7 @@ async function connectDrive() {
       $('#driveCodeStatus').classList.add('err');
     }
   } finally {
-    driveBusy = false;
+    cloudBusy = false;
     driveAuthCtrl = null;
   }
 }
@@ -1491,9 +1683,11 @@ function disconnectDrive() {
     Object.assign(S.settings.drive, { refreshToken: '', accessToken: '', expiresAt: 0, email: '', folderId: '', connectedAt: 0 });
   }
   saveSettings();
-  remoteBooks = [];
-  updateDriveDlg();
-  $('#driveList').innerHTML = '';
+  if (remoteKind === 'drive') {
+    remoteBooks = [];
+    $('#driveList').innerHTML = '';
+  }
+  updateCloudDlg('drive');
   driveNote('已断开。本机的书和批注都不受影响');
 }
 
@@ -1525,43 +1719,72 @@ function openDriveExternal() {
   window.open(driveCodeUrl, '_blank', 'noopener');
 }
 
-async function refreshRemoteList() {
+async function refreshRemoteList(kind) {
+  kind = kind || cloudKind();
+  const seq = ++cloudListSeq;
+  remoteKind = kind;
+  if (kind === 'github') {
+    const cfg = githubBookCfg();
+    if (!cfg) {
+      remoteBooks = [];
+      $('#ghBookList').innerHTML = '';
+      return ghBookNote('还没有配置 GitHub 仓库。点下面的「GitHub 设置」填仓库和 Token。', true);
+    }
+    $('#ghBookList').innerHTML = '<div class="cloud-empty">正在读取 GitHub 书库…</div>';
+    try {
+      const list = await ghbooks.listBooks(cfg);
+      if (seq !== cloudListSeq) return;
+      remoteBooks = list;
+      await renderRemoteList('github', list, seq);
+      if (seq !== cloudListSeq) return;
+      ghBookNote(list.length ? `云端 ${list.length} 本` : '云端还没有书');
+    } catch (e) {
+      if (seq !== cloudListSeq) return;
+      remoteBooks = [];
+      $('#ghBookList').innerHTML = '';
+      ghBookNote(ghbooks.describeError(e), true);
+    }
+    return;
+  }
+
   const ctx = driveCtx();
   if (!ctx || !driveConnected()) return;
-  const seq = ++driveListSeq;
   $('#driveList').innerHTML = '<div class="cloud-empty">正在读取云书架…</div>';
   try {
     const list = await drive.listBooks(ctx);
-    if (seq !== driveListSeq) return;
+    if (seq !== cloudListSeq) return;
     remoteBooks = list;
-    await renderRemoteList();
-    if (seq !== driveListSeq) return;
+    await renderRemoteList('drive', list, seq);
+    if (seq !== cloudListSeq) return;
     driveNote(list.length ? `云端 ${list.length} 本` : '云端还没有书');
   } catch (e) {
-    if (seq !== driveListSeq) return;
+    if (seq !== cloudListSeq) return;
     remoteBooks = [];
     $('#driveList').innerHTML = '';
     driveNote(drive.describeError(e), true);
   }
 }
 
-async function renderRemoteList() {
+async function renderRemoteList(kind, list = remoteBooks, seq = cloudListSeq) {
+  kind = kind || remoteKind;
   const local = await db.listBooks();
+  if (seq !== cloudListSeq) return; // 等 db 的时候用户切了后端：别把旧列表画进新页签
   const byHash = new Map();
   for (const b of local) {
     if (b.sourceHash) byHash.set(b.sourceHash, b);
     if (b.drive && b.drive.fileId) byHash.set('id:' + b.drive.fileId, b);
+    if (b.github && b.github.path) byHash.set('id:' + b.github.path, b);
   }
-  const box = $('#driveList');
+  const box = kind === 'github' ? $('#ghBookList') : $('#driveList');
   box.innerHTML = '';
-  if (!remoteBooks.length) {
+  if (!list.length) {
     const empty = document.createElement('div');
     empty.className = 'cloud-empty';
-    empty.textContent = '云端还没有书。点书架上的 ☁ 上传。';
+    empty.textContent = kind === 'github' ? 'GitHub 书库还没有书。点书架上的 ☁ 上传。' : '云端还没有书。点书架上的 ☁ 上传。';
     box.appendChild(empty);
     return;
   }
-  for (const r of remoteBooks) {
+  for (const r of list) {
     const row = document.createElement('div');
     row.className = 'cloud-item';
     const main = document.createElement('div');
@@ -1598,24 +1821,36 @@ function remoteByFileId(id) {
 }
 
 async function downloadRemote(item) {
-  if (!item || driveBusy) return;
-  const ctx = driveCtx();
-  if (!ctx || !driveConnected()) return driveNote('先连接 Google Drive', true);
-  driveBusy = true;
+  if (!item || cloudBusy) return;
+  const kind = item.backend === 'github' ? 'github' : 'drive';
+  const label = cloudKindLabel(kind);
+  cloudBusy = true;
   closeDriveDlg();
-  showLoading('正在从 Google Drive 下载…');
-  setDriveProgress(0, item.size);
+  showLoading(`正在从 ${label} 下载…`);
+  setCloudProgress(0, item.size);
   try {
-    const got = await drive.downloadBook(ctx, item, setDriveProgress);
+    let got;
+    if (kind === 'github') {
+      const cfg = githubBookCfg();
+      if (!cfg) throw new gs.GhError('validation', '先配置 GitHub 仓库');
+      got = await ghbooks.downloadBook(cfg, item, setCloudProgress);
+    } else {
+      const ctx = driveCtx();
+      if (!ctx || !driveConnected()) throw new Error('先连接 Google Drive');
+      got = await drive.downloadBook(ctx, item, setCloudProgress);
+    }
     hideLoading();
-    await importPdf({ bytes: got.bytes, name: item.name || (item.title ? item.title + '.pdf' : 'book.pdf'), drive: item, kind: item.kind || 'auto' });
+    const name = item.name || (item.title ? item.title + '.pdf' : 'book.pdf');
+    await importPdf({ bytes: got.bytes, name, title: item.title || '', ...(kind === 'github' ? { github: item } : { drive: item }), kind: item.kind || 'auto' });
   } catch (e) {
     hideLoading();
-    toast('下载失败：' + drive.describeError(e), 4500);
-    openDriveDlg({ refresh: false });
-    driveNote(drive.describeError(e), true);
+    const msg = kind === 'github' ? ghbooks.describeError(e) : drive.describeError(e);
+    toast('下载失败：' + msg, 4500);
+    openDriveDlg({ refresh: false, kind });
+    if (kind === 'github') ghBookNote(msg, true);
+    else driveNote(msg, true);
   } finally {
-    driveBusy = false;
+    cloudBusy = false;
   }
 }
 
@@ -1633,13 +1868,24 @@ async function patchBookMeta(id, fields) {
 }
 
 function onCloudBook(b) {
+  const kind = cloudKind();
+  if (kind === 'github') {
+    if (!githubBookCfg()) {
+      pendingUploadId = b.id;
+      openDriveDlg({ kind: 'github' });
+      ghBookNote('先配置 GitHub 仓库，配好后会自动上传这本', false);
+      return;
+    }
+    uploadLocalBook(b, { kind });
+    return;
+  }
   if (!driveConnected()) {
     pendingUploadId = b.id;
-    openDriveDlg();
+    openDriveDlg({ kind: 'drive' });
     driveNote('先连接 Google Drive，连好之后会自动上传这本', false);
     return;
   }
-  uploadLocalBook(b);
+  uploadLocalBook(b, { kind });
 }
 
 /** 老书没留原 PDF：让用户补选一次，只存文件，不重新解析 */
@@ -1695,10 +1941,14 @@ async function attachSource(bookId, bytes, name, opts = {}) {
 
 async function uploadLocalBook(b, opts = {}) {
   if (!b) return false;
+  return (opts.kind || cloudKind()) === 'github' ? uploadGithubBook(b, opts) : uploadDriveBook(b, opts);
+}
+
+async function uploadDriveBook(b, opts = {}) {
   if (!driveConnected()) {
     if (!opts.bulk) {
       pendingUploadId = b.id;
-      openDriveDlg();
+      openDriveDlg({ kind: 'drive' });
       driveNote('先连接 Google Drive', false);
     }
     return false;
@@ -1714,14 +1964,14 @@ async function uploadLocalBook(b, opts = {}) {
     pickSourceFor(b);
     return false;
   }
-  if (driveBusy && !opts.bulk) return false;
-  const ownBusy = !driveBusy;
-  if (ownBusy) driveBusy = true;
+  if (cloudBusy && !opts.bulk) return false;
+  const ownBusy = !cloudBusy;
+  if (ownBusy) cloudBusy = true;
   try {
     const bytes = new Uint8Array(await rec.blob.arrayBuffer());
     const hash = await sha256Hex(bytes);
     showLoading('正在上传到 Google Drive…');
-    setDriveProgress(0, bytes.length);
+    setCloudProgress(0, bytes.length);
     const res = await drive.uploadBook(
       driveCtx(),
       {
@@ -1734,7 +1984,7 @@ async function uploadLocalBook(b, opts = {}) {
         parserVersion: b.parserVersion || PARSER_VERSION,
         addedAt: b.addedAt || Date.now(),
       },
-      setDriveProgress,
+      setCloudProgress,
     );
     hideLoading();
     await patchBookMeta(b.id, {
@@ -1746,16 +1996,82 @@ async function uploadLocalBook(b, opts = {}) {
     });
     if (!opts.quiet) toast(res.existing ? `《${b.title}》已经在云端了` : `已上传《${b.title}》`, 3000);
     renderShelf();
-    if (!opts.bulk && !$('#driveDlg').classList.contains('hidden')) refreshRemoteList();
+    if (!opts.bulk && remoteKind === 'drive' && !$('#driveDlg').classList.contains('hidden')) refreshRemoteList('drive');
     return true;
   } catch (e) {
     hideLoading();
     const msg = drive.describeError(e);
     if (!opts.quiet) toast('上传失败：' + msg, 4500);
-    if (!$('#driveDlg').classList.contains('hidden')) driveNote(msg, true);
+    if (remoteKind === 'drive' && !$('#driveDlg').classList.contains('hidden')) driveNote(msg, true);
     return false;
   } finally {
-    if (ownBusy) driveBusy = false;
+    if (ownBusy) cloudBusy = false;
+  }
+}
+
+async function uploadGithubBook(b, opts = {}) {
+  const cfg = githubBookCfg();
+  if (!cfg) {
+    if (!opts.bulk) {
+      pendingUploadId = b.id;
+      openDriveDlg({ kind: 'github' });
+      ghBookNote('先配置 GitHub 仓库', false);
+    }
+    return false;
+  }
+  let rec = null;
+  try {
+    rec = await db.getFile(b.id);
+  } catch (e) {
+    rec = null;
+  }
+  if (!rec) {
+    if (opts.bulk) return false;
+    pickSourceFor(b);
+    return false;
+  }
+  if (cloudBusy && !opts.bulk) return false;
+  const ownBusy = !cloudBusy;
+  if (ownBusy) cloudBusy = true;
+  try {
+    const bytes = new Uint8Array(await rec.blob.arrayBuffer());
+    const hash = await sha256Hex(bytes);
+    showLoading('正在上传到 GitHub…');
+    setCloudProgress(0, bytes.length);
+    const res = await ghbooks.uploadBook(
+      cfg,
+      {
+        bytes,
+        hash,
+        title: b.title,
+        kind: b.kind || 'auto',
+        pages: (b.stats && b.stats.pages) || 0,
+        stats: b.stats || {},
+        parserVersion: b.parserVersion || PARSER_VERSION,
+        addedAt: b.addedAt || Date.now(),
+      },
+      setCloudProgress,
+    );
+    hideLoading();
+    await patchBookMeta(b.id, {
+      sourceHash: hash,
+      sourceSize: bytes.length,
+      hasSource: true,
+      parserVersion: b.parserVersion || PARSER_VERSION,
+      github: { path: res.path, hash, name: res.name || '', size: res.size || bytes.length, uploadedAt: Date.now() },
+    });
+    if (!opts.quiet) toast(res.existing ? `《${b.title}》已经在云端了` : `已上传《${b.title}》`, 3000);
+    renderShelf();
+    if (!opts.bulk && remoteKind === 'github' && !$('#driveDlg').classList.contains('hidden')) refreshRemoteList('github');
+    return true;
+  } catch (e) {
+    hideLoading();
+    const msg = ghbooks.describeError(e);
+    if (!opts.quiet) toast('上传失败：' + msg, 4500);
+    if (remoteKind === 'github' && !$('#driveDlg').classList.contains('hidden')) ghBookNote(msg, true);
+    return false;
+  } finally {
+    if (ownBusy) cloudBusy = false;
   }
 }
 
@@ -1765,45 +2081,59 @@ async function uploadLocalBookById(id) {
 }
 
 async function uploadAllBooks() {
-  if (driveBusy) return;
+  if (cloudBusy) return;
+  const kind = cloudKind();
+  const note = kind === 'github' ? ghBookNote : driveNote;
+  if (kind === 'github' && !githubBookCfg()) return ghBookNote('还没有配置 GitHub 仓库', true);
+  if (kind === 'drive' && !driveConnected()) return driveNote('先连接 Google Drive', true);
   const books = await db.listBooks();
   const todo = books.filter((b) => b.hasSource);
   const noSource = books.length - todo.length;
   if (!todo.length) {
-    return driveNote(noSource ? '本机的书都没有保留原 PDF，重新导入后才能上传' : '书架上还没有书', true);
+    return note(noSource ? '本机的书都没有保留原 PDF，重新导入后才能上传' : '书架上还没有书', true);
   }
-  driveBusy = true;
+  cloudBusy = true;
   let done = 0;
   let failed = 0;
   try {
     for (const b of todo) {
-      if (await uploadLocalBook(b, { bulk: true, quiet: true })) done++;
+      if (await uploadLocalBook(b, { bulk: true, quiet: true, kind })) done++;
       else failed++;
     }
   } finally {
-    driveBusy = false;
+    cloudBusy = false;
   }
-  await refreshRemoteList();
-  driveNote(`上传完成：${done} 本${failed ? `，${failed} 本失败` : ''}${noSource ? `；${noSource} 本没有原 PDF，跳过` : ''}`, failed > 0);
+  await refreshRemoteList(kind);
+  note(`上传完成：${done} 本${failed ? `，${failed} 本失败` : ''}${noSource ? `；${noSource} 本没有原 PDF，跳过` : ''}`, failed > 0);
 }
 
 async function deleteRemote(item) {
   if (!item) return;
-  if (!confirm(`从 Google Drive 删除《${item.title || item.name}》？本机的书不会跟着删。`)) return;
-  const ctx = driveCtx();
-  if (!ctx) return;
-  driveNote('正在删除…');
+  const kind = item.backend === 'github' ? 'github' : 'drive';
+  const label = cloudKindLabel(kind);
+  const note = kind === 'github' ? ghBookNote : driveNote;
+  if (!confirm(`从 ${label} 删除《${item.title || item.name}》？本机的书不会跟着删。`)) return;
+  note('正在删除…');
   try {
-    await drive.deleteBook(ctx, item);
+    if (kind === 'github') {
+      const cfg = githubBookCfg();
+      if (!cfg) throw new gs.GhError('validation', '先配置 GitHub 仓库');
+      await ghbooks.deleteBook(cfg, item);
+    } else {
+      const ctx = driveCtx();
+      if (!ctx) return;
+      await drive.deleteBook(ctx, item);
+    }
     const books = await db.listBooks();
     for (const b of books) {
-      if (b.drive && b.drive.fileId === item.fileId) await patchBookMeta(b.id, { drive: null });
+      const hit = kind === 'github' ? b.github && b.github.path === item.fileId : b.drive && b.drive.fileId === item.fileId;
+      if (hit) await patchBookMeta(b.id, { [kind]: null });
     }
-    await refreshRemoteList();
+    await refreshRemoteList(kind);
     toast('已从云端删除');
     renderShelf();
   } catch (e) {
-    driveNote(drive.describeError(e), true);
+    note(kind === 'github' ? ghbooks.describeError(e) : drive.describeError(e), true);
   }
 }
 
@@ -2640,6 +2970,21 @@ function initEvents() {
     });
   }
 
+  const renameDlg = $('#renameDlg');
+  renameDlg.addEventListener('click', (e) => {
+    if (e.target === renameDlg) return closeRenameDlg();
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.act === 'save') saveRenameDlg();
+    else closeRenameDlg();
+  });
+  $('#renameInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveRenameDlg();
+    }
+  });
+
   document.addEventListener('click', (e) => {
     const x = e.target.closest && e.target.closest('[data-close]');
     if (x) closePanels();
@@ -2803,13 +3148,15 @@ function initEvents() {
   // 电脑上：方向键 / 空格 / PageUp / PageDown / Home / End 翻页
   window.addEventListener('keydown', (e) => {
     // 这些弹层书架上也能开，得排在下面两个早退之前（阅读器藏着 / 焦点在输入框里）
+    if (e.key === 'Escape' && !$('#renameDlg').classList.contains('hidden')) return closeRenameDlg();
     if (e.key === 'Escape' && !$('#importDlg').classList.contains('hidden')) return closeImportDlg();
     if (e.key === 'Escape' && !$('#aiDlg').classList.contains('hidden')) return closeAiDlg();
     if (e.key === 'Escape' && !$('#aiReviewDlg').classList.contains('hidden')) return closeAiReviewDlg();
     if (e.key === 'Escape' && !$('#aiRunDlg').classList.contains('hidden')) return cancelAiRun();
     if (e.key === 'Escape' && !$('#driveCodeDlg').classList.contains('hidden')) return closeDriveCodeDlg();
-    if (e.key === 'Escape' && !$('#driveDlg').classList.contains('hidden')) return closeDriveDlg();
+    // 同步配置可能叠在云书架上面（「GitHub 设置」），先关上面那层
     if (e.key === 'Escape' && !$('#syncDlg').classList.contains('hidden')) return closeSyncDlg();
+    if (e.key === 'Escape' && !$('#driveDlg').classList.contains('hidden')) return closeDriveDlg();
     if ($('#reader').classList.contains('hidden')) return;
     if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -2937,30 +3284,39 @@ function initEvents() {
     else closeSyncDlg();
   });
 
-  // Google Drive
+  // 云书架：GitHub / Google Drive
   const ddlg = $('#driveDlg');
   ddlg.addEventListener('click', (e) => {
     if (e.target === ddlg) return closeDriveDlg();
+    const tab = e.target.closest('button[data-cloud]');
+    if (tab) return setCloudKind(tab.dataset.cloud);
     const b = e.target.closest('button');
     if (!b) return;
     const act = b.dataset.act;
     if (act === 'connect') connectDrive();
-    else if (act === 'refresh') refreshRemoteList();
+    else if (act === 'refresh') refreshRemoteList('drive');
     else if (act === 'uploadAll') uploadAllBooks();
     else if (act === 'disconnect') disconnectDrive();
+    else if (act === 'ghRefresh') refreshRemoteList('github');
+    else if (act === 'ghUploadAll') uploadAllBooks();
+    else if (act === 'ghConfig') openSyncDlg('cloud');
     else if (act === 'cancel') closeDriveDlg();
   });
-  $('#driveList').addEventListener('click', (e) => {
-    const b = e.target.closest('button');
-    if (!b) return;
-    if (b.dataset.download) {
-      const item = remoteByFileId(b.dataset.download);
-      if (item) downloadRemote(item);
-    } else if (b.dataset.del) {
-      const item = remoteByFileId(b.dataset.del);
-      if (item) deleteRemote(item);
-    }
-  });
+  const bindCloudList = (sel) => {
+    $(sel).addEventListener('click', (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      if (b.dataset.download) {
+        const item = remoteByFileId(b.dataset.download);
+        if (item) downloadRemote(item);
+      } else if (b.dataset.del) {
+        const item = remoteByFileId(b.dataset.del);
+        if (item) deleteRemote(item);
+      }
+    });
+  };
+  bindCloudList('#driveList');
+  bindCloudList('#ghBookList');
   const cdlg = $('#driveCodeDlg');
   cdlg.addEventListener('click', (e) => {
     if (e.target === cdlg) return closeDriveCodeDlg();
@@ -3016,6 +3372,10 @@ async function backToShelf() {
 
 // 给安卓壳用：返回键
 window.appBack = function () {
+  if (!$('#renameDlg').classList.contains('hidden')) {
+    closeRenameDlg();
+    return true;
+  }
   if (!$('#importDlg').classList.contains('hidden')) {
     closeImportDlg();
     return true;
@@ -3036,12 +3396,12 @@ window.appBack = function () {
     closeDriveCodeDlg();
     return true;
   }
-  if (!$('#driveDlg').classList.contains('hidden')) {
-    closeDriveDlg();
-    return true;
-  }
   if (!$('#syncDlg').classList.contains('hidden')) {
     closeSyncDlg();
+    return true;
+  }
+  if (!$('#driveDlg').classList.contains('hidden')) {
+    closeDriveDlg();
     return true;
   }
   if (!$('#noteDlg').classList.contains('hidden')) {
@@ -3161,11 +3521,15 @@ window.__readin = {
   closeSyncDlg,
   saveSyncDlg,
   testSyncDlg,
-  // Google Drive（端到端测试也从这里开）
+  // 云书架：GitHub / Google Drive（端到端测试也从这里开）
   drive,
   driveauth,
+  ghbooks,
   driveCfg,
   driveConnected,
+  cloudKind,
+  setCloudKind,
+  updateCloudDlg,
   openDriveDlg,
   closeDriveDlg,
   connectDrive,
