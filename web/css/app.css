@@ -160,6 +160,37 @@ body[data-mode="zh"] .blk.en-only .imgwrap[data-side="en"] { display: block; }
 .blk.formula img { display: block; max-width: 100%; height: auto; }
 body[data-theme="dark"] .blk.formula img { filter: invert(1) hue-rotate(180deg); }
 body[data-theme="sepia"] .blk.formula img { filter: sepia(.35); }
+/* 代码块：保留缩进、横向滚动，不要把整页撑宽 */
+.blk.code { margin: 18px 0; }
+.code-wrap {
+  border: 1px solid var(--rule); border-radius: 10px; background: var(--card);
+  overflow: hidden;
+}
+.code-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 5px 10px 5px 12px; border-bottom: 1px solid var(--rule);
+}
+.code-lang {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted);
+}
+.code-copy { font-size: 12px; color: var(--muted); padding: 2px 4px; }
+.code-block { margin: 0; padding: 12px 14px; background: transparent; overflow-x: auto; }
+.code-text {
+  display: block; white-space: pre; tab-size: 4;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-size: .84em; line-height: 1.55;
+}
+body[data-font="serif"] .code-text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+/* 公式：有 LaTeX 时用 KaTeX，没有时仍显示裁剪图 */
+.math-block { text-align: center; overflow-x: auto; overflow-y: hidden; padding: 6px 0; }
+.math-block .katex { font-size: 1.08em; }
+.math-raw {
+  margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--card);
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: .84em;
+}
+
 .blk.fig .cap, .blk.table .cap { margin-top: 6px; font-size: .86em; color: var(--muted); line-height: 1.5; }
 .blk.fig .cap .en, .blk.table .cap .en { display: block; }
 body[data-mode="zh"] .blk.fig .cap .en, body[data-mode="zh"] .blk.table .cap .en { display: none; }
@@ -291,7 +322,7 @@ body.no-comments .anno { display: none; }
 .dlg-title { font-size: 16px; font-weight: 600; margin-bottom: 2px; }
 .fld { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
 .fld span { width: 46px; font-size: 14px; color: var(--muted); flex: none; }
-.dlg input {
+.dlg input, .dlg select {
   flex: 1; min-width: 0;
   font: inherit; font-size: 16px; line-height: 1.4; color: var(--fg);
   background: var(--card); border: 1px solid var(--rule); border-radius: 12px;
@@ -299,6 +330,7 @@ body.no-comments .anno { display: none; }
   /* body 是 user-select: none，不单独放开的话 WebView 里根本打不了字 */
   -webkit-user-select: text; user-select: text;
 }
+.dlg select { -webkit-appearance: none; appearance: none; }
 .dlg-note { font-size: 13px; color: var(--muted); line-height: 1.55; margin-top: 10px; min-height: 20px; }
 .dlg-note.err { color: #e5484d; }
 
@@ -314,6 +346,42 @@ body.no-comments .anno { display: none; }
 .cloud-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
 .cloud-empty { padding: 18px 0 6px; font-size: 13px; color: var(--muted); text-align: center; }
 .txt-btn:disabled { opacity: .45; }
+/* 导入类型选择 */
+.import-box { max-width: 460px; }
+.import-list { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 4px; }
+.import-opt {
+  display: block; width: 100%; text-align: left; padding: 10px 12px;
+  border: 1px solid var(--rule); border-radius: 12px; background: var(--card);
+}
+.import-opt.on { border-color: var(--accent); }
+.import-name { display: block; font-size: 15px; font-weight: 600; line-height: 1.35; }
+.import-desc { display: block; font-size: 12.5px; color: var(--muted); line-height: 1.5; margin-top: 2px; }
+
+/* AI 复检 */
+.ai-box { max-height: 90vh; overflow-y: auto; }
+.ai-review-box { max-height: 90vh; display: flex; flex-direction: column; }
+.ai-list { flex: 1; overflow-y: auto; margin: 4px -4px 0; padding: 0 4px; }
+.ai-item {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 10px 4px; border-bottom: 1px solid var(--rule);
+}
+.ai-item input[type='checkbox'] {
+  flex: none; width: 18px; height: 18px; margin: 1px 0 0; padding: 0;
+  border-radius: 4px; accent-color: var(--accent);
+}
+.ai-main { flex: 1; min-width: 0; }
+.ai-head { font-size: 12px; color: var(--muted); }
+.ai-before, .ai-after {
+  font-size: 13px; line-height: 1.5; margin-top: 4px; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.ai-before { color: var(--muted); }
+.ai-after { color: var(--fg); }
+.ai-drop { color: #e5484d; }
+.ai-why { font-size: 12px; color: var(--muted); margin-top: 3px; line-height: 1.45; }
+.ai-warn { font-size: 12px; color: #e5484d; margin-top: 3px; }
+.sheet-foot #btnAiReview { display: block; width: 100%; margin-bottom: 8px; padding: 9px 12px; }
+
 .device-code {
   font: 600 30px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   letter-spacing: 3px; text-align: center; padding: 14px 0 6px; color: var(--fg);

@@ -7,6 +7,7 @@
 <title>Readin</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="css/app.css">
+<link rel="stylesheet" href="vendor/katex/katex.min.css">
 </head>
 <body>
 
@@ -130,6 +131,7 @@
       </div>
     </div>
     <div class="sheet-foot">
+      <button id="btnAiReview" class="txt-btn">AI 复检…</button>
       <button id="btnDelete" class="btn-danger">删除这本书</button>
     </div>
   </aside>
@@ -192,6 +194,39 @@
   </div>
 </div>
 
+<!-- ============ 导入类型 ============ -->
+<div id="importDlg" class="dlg hidden">
+  <div class="dlg-box import-box">
+    <div class="dlg-title">导入 PDF</div>
+    <p class="dlg-note">先选版面类型，再选文件。自动识别认错时（比如影印件被当成单语、双语没有配对上），可以在这里手动指定。</p>
+    <div class="import-list">
+      <button class="import-opt on" data-kind="auto">
+        <span class="import-name">自动识别</span>
+        <span class="import-desc">按页面宽度和文字分布判断，大多数书用这个就行</span>
+      </button>
+      <button class="import-opt" data-kind="dual">
+        <span class="import-name">双语对照</span>
+        <span class="import-desc">pdf2zh / BabelDOC 生成的双栏对照 PDF</span>
+      </button>
+      <button class="import-opt" data-kind="mono-zh">
+        <span class="import-name">单语中文</span>
+        <span class="import-desc">中文原版或只有中文的单栏 PDF</span>
+      </button>
+      <button class="import-opt" data-kind="mono-en">
+        <span class="import-name">单语英文</span>
+        <span class="import-desc">英文原版或只有英文的单栏 PDF</span>
+      </button>
+      <button class="import-opt" data-kind="scan">
+        <span class="import-name">影印版</span>
+        <span class="import-desc">整页扫描图 + OCR 文字层；放宽扫描页的识别门槛</span>
+      </button>
+    </div>
+    <div class="dlg-row">
+      <button class="txt-btn" data-act="cancel">取消</button>
+    </div>
+  </div>
+</div>
+
 <!-- ============ 同步配置 ============ -->
 <div id="syncDlg" class="dlg hidden">
   <div class="dlg-box sync-box">
@@ -249,6 +284,64 @@
       <button class="txt-btn" data-act="copy">复制</button>
       <button class="txt-btn" data-act="open">打开浏览器</button>
       <button class="txt-btn" data-act="cancel">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ AI 复检：接口设置 ============ -->
+<div id="aiDlg" class="dlg hidden">
+  <div class="dlg-box ai-box">
+    <div class="dlg-title">AI 复检</div>
+    <p class="dlg-note">把每一页的渲染图和解析结果交给多模态模型，对照修正 OCR 错字、代码、公式和图注。只在点「开始复检」时联网；Key 只存本机，不参与任何同步。</p>
+    <label class="fld"><span>接口</span>
+      <select id="aiProvider">
+        <option value="openai">OpenAI 兼容</option>
+        <option value="anthropic">Anthropic</option>
+      </select>
+    </label>
+    <label class="fld"><span>地址</span><input id="aiBaseUrl" type="url" placeholder="https://api.openai.com/v1" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label class="fld"><span>模型</span><input id="aiModel" type="text" placeholder="gpt-4o-mini" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label class="fld"><span>Key</span><input id="aiKey" type="password" placeholder="sk-…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label class="fld"><span>范围</span>
+      <select id="aiScope">
+        <option value="chapter">当前章</option>
+        <option value="page">当前页</option>
+        <option value="book">全书</option>
+      </select>
+    </label>
+    <label class="fld"><span>页数</span><input id="aiMaxPages" type="number" min="1" max="500" step="1" value="20"></label>
+    <div id="aiNote" class="dlg-note"></div>
+    <div class="dlg-row">
+      <button class="txt-btn" data-act="cancel">取消</button>
+      <button class="txt-btn" data-act="save">保存</button>
+      <button class="txt-btn primary" data-act="run">开始复检</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ AI 复检：运行进度 ============ -->
+<div id="aiRunDlg" class="dlg hidden">
+  <div class="dlg-box">
+    <div class="dlg-title">AI 复检</div>
+    <div class="bar"><i id="aiRunBar"></i></div>
+    <div id="aiRunText" class="dlg-note">准备中…</div>
+    <div class="dlg-row">
+      <button id="aiRunClose" class="txt-btn hidden" data-act="close">查看结果</button>
+      <button id="aiRunCancel" class="txt-btn" data-act="cancel">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ AI 复检：修改预览 ============ -->
+<div id="aiReviewDlg" class="dlg hidden">
+  <div class="dlg-box ai-review-box">
+    <div class="dlg-title">AI 复检结果</div>
+    <div id="aiReviewNote" class="dlg-note"></div>
+    <div id="aiReviewList" class="ai-list"></div>
+    <div class="dlg-row">
+      <button class="txt-btn" data-act="toggle">全不选</button>
+      <button class="txt-btn" data-act="cancel">取消</button>
+      <button class="txt-btn primary" data-act="apply">应用选中</button>
     </div>
   </div>
 </div>

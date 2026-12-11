@@ -25,6 +25,13 @@ rm -rf web/vendor/cmaps web/vendor/standard_fonts
 cp -r tools/node_modules/pdfjs-dist/cmaps web/vendor/cmaps
 cp -r tools/node_modules/pdfjs-dist/standard_fonts web/vendor/standard_fonts
 
+# KaTeX 的样式和字体：JS 由 esbuild 打进 vendor/app.js，CSS 和字体单独拷，
+# katex.min.css 里的 fonts/... 会相对 vendor/katex/ 解析
+rm -rf web/vendor/katex
+mkdir -p web/vendor/katex
+cp tools/node_modules/katex/dist/katex.min.css web/vendor/katex/katex.min.css
+cp -r tools/node_modules/katex/dist/fonts web/vendor/katex/fonts
+
 DEST=android/app/src/main/assets/web
 rm -rf "$DEST"
 mkdir -p "$DEST"

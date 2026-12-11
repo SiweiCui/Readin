@@ -22,6 +22,8 @@ const MIME = {
   '.bcmap': 'application/octet-stream',
   '.pfb': 'application/octet-stream',
   '.ttf': 'font/ttf',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
 };
 
 const server = http.createServer((req, res) => {
@@ -54,7 +56,9 @@ fs.mkdirSync(shotDir, { recursive: true });
 await page.goto(`http://127.0.0.1:${port}/index.html`);
 await page.waitForSelector('#shelf:not(.hidden)', { timeout: 30000 });
 
-const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#btnImport')]);
+await page.click('#btnImport');
+await page.waitForSelector('#importDlg:not(.hidden)');
+const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#importDlg [data-kind="auto"]')]);
 await chooser.setFiles(PDF);
 await page.waitForSelector('#reader:not(.hidden)', { timeout: 120000 });
 await page.waitForTimeout(600);

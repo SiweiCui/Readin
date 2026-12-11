@@ -23,6 +23,8 @@ const MIME = {
   '.bcmap': 'application/octet-stream',
   '.pfb': 'application/octet-stream',
   '.ttf': 'font/ttf',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
 };
 
 const server = http.createServer((req, res) => {
@@ -54,7 +56,9 @@ fs.mkdirSync(shotDir, { recursive: true });
 const t0 = Date.now();
 await page.goto(`http://127.0.0.1:${port}/index.html`);
 await page.waitForSelector('#shelf:not(.hidden)');
-const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#btnImport')]);
+await page.click('#btnImport');
+await page.waitForSelector('#importDlg:not(.hidden)');
+const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#importDlg [data-kind="auto"]')]);
 await chooser.setFiles(pdfPath);
 await page.waitForSelector('#reader:not(.hidden)', { timeout: 600000 });
 console.log('converted in %ss', ((Date.now() - t0) / 1000).toFixed(1));

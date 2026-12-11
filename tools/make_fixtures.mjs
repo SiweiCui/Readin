@@ -39,6 +39,13 @@ body { font-family: "Latin Modern Roman", "Liberation Serif", serif; font-size: 
 .den { padding: 1.5pt 4pt 0; }
 .formula sup { font-size: 7pt; }
 .note { font-size: 8.5pt; margin: 0; }
+/* 代码块：等宽字体 + 保留空格。解析器靠字体名和行内标点认代码。 */
+.code {
+  font-family: "DejaVu Sans Mono", "Liberation Mono", monospace;
+  font-size: 8.5pt; line-height: 12pt; white-space: pre;
+  background: #f4f4f6; border: 1px solid #ddd; border-radius: 3pt;
+  padding: 8pt 10pt; margin: 10pt 0 13pt;
+}
 /* 表格线要整行整列地画：解析器只认「宽度够、且细」的横线和竖线，
    画在每个单元格里的小短横线攒不成一个表。 */
 .tb { border: 1px solid #222; margin: 0 0 11pt; font-size: 9.5pt; }
@@ -187,10 +194,42 @@ const monoEn = () =>
     </div>`,
   ].join(''));
 
+// 代码块样本：等宽字体 + 缩进 + 典型关键字。e2e_code.mjs 用它检查解析器有没有把
+// 代码从正文里分出来，以及前端是不是按 <pre> 渲染、有没有把缩进吃掉。
+const codeDoc = () =>
+  page(`<style>${MONO}</style>` + [
+    `<div class="page">
+      <div class="h1">Chapter 3  A Small Parser</div>
+      <div class="p">A parser does not need to understand a book. It only has to turn a page into a list of things it can name. The function below keeps every line that is not blank and trims the whitespace at the right edge.</div>
+      <div class="code">def parse(lines):
+    blocks = []
+    for line in lines:
+        if not line.strip():
+            continue
+        blocks.append(line.rstrip())
+    return blocks</div>
+      <div class="p">The list of blocks is still just text, but now each block has a boundary. Everything after this step works on blocks, not on pages, which is what makes reflow on a phone possible.</div>
+    </div>`,
+    `<div class="page">
+      <div class="h1">Chapter 4  Rendering Code</div>
+      <div class="p">Code should keep its indentation when it reaches the screen. A proportional font hides the structure, so the reader has to guess where a loop begins and where it ends.</div>
+      <div class="code">function render(blocks) {
+  return blocks.map((block) =&gt; {
+    if (block.type === "code") {
+      return &#96;&lt;pre&gt;\${block.text}&lt;/pre&gt;&#96;;
+    }
+    return renderParagraph(block);
+  });
+}</div>
+      <div class="p">Once the block type is known, the rest is presentation: a monospace face, a background that separates the block from the prose, and horizontal scrolling for long lines.</div>
+    </div>`,
+  ].join(''));
+
 const FIXTURES = [
   { name: 'dual.compare.pdf', html: dual },
   { name: 'mono-zh.pdf', html: monoZh },
   { name: 'mono-en.pdf', html: monoEn },
+  { name: 'code.pdf', html: codeDoc },
 ];
 
 // 一张示意插图：礁石、潮池、海星和几只海葵。解析器按图片尺寸（≥60×45pt）认插图。

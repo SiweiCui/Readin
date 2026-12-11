@@ -25,6 +25,10 @@ export const CFG = {
 const CJK = /[㐀-鿿豈-﫿　-〿＀-￯]/;
 const CJK_SPACE = /([㐀-鿿豈-﫿　-〿＀-￯])\s+(?=[㐀-鿿豈-﫿　-〿＀-￯])/g;
 
+// 等宽字体名。pdf.js 有时只给内部 id（g_d0_f1），拿不到字体名时靠行内特征兜底。
+const MONO_FONT =
+  /(mono|courier|consol|menlo|monaco|source ?code|fira ?code|jetbrains|inconsolata|iosevka|lucida console|andale mono|dejavu sans mono|liberation mono|noto sans mono|roboto mono|sf ?mono|ubuntu mono|cascadia|hack|anonymous pro|cmtt|typewriter)/i;
+
 // 字体 ToUnicode 偶尔会漏出控制字符（页脚、图注里都见过），直接删掉
 const CTRL = /[\u0000-\u0008\u000B-\u001F\u007F]/g;
 
@@ -183,9 +187,34 @@ function joinItems(items) {
   return out.replace(/\s+/g, ' ').trim();
 }
 
+// 代码要保留缩进和连续空格，不能走 joinItems 的「空白压成一个空格」。
+// 按字符宽度把水平空隙折成空格数，最多 12 个，避免把并排两栏的间隙也搬进来。
+function joinItemsRaw(items) {
+  let out = '';
+  let prev = null;
+  for (const it of items) {
+    if (!it.str) continue;
+    if (prev) {
+      const gap = it.x0 - prev.x1;
+      const em = Math.min(prev.size, it.size) || 10;
+      if (gap > 0.12 * em && !/\s$/.test(out) && !/^\s/.test(it.str)) {
+        out += ' '.repeat(Math.max(1, Math.min(12, Math.round(gap / (0.5 * em)))));
+      }
+    }
+    out += it.str;
+    prev = it;
+  }
+  return out
+    .replace(/\t/g, '    ')
+    .replace(/ /g, ' ')
+    .replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+    .replace(/\s+$/, '');
+}
+
 /** 读一页的文字层，按左右半页分组，合并成行。 */
 export async function pageLines(page, pageH, mid, fontCache) {
   const tc = await page.getTextContent();
+  const styles = tc.styles || {};
   const items = [];
   const ghosts = []; // 有宽度但抽不出字的片段（字体没有 ToUnicode），只能当图看
   for (const it of tc.items) {
@@ -209,7 +238,11 @@ export async function pageLines(page, pageH, mid, fontCache) {
     const size = Math.hypot(m[1], m[3]) || it.height || 10;
     const x0 = m[4];
     const w = it.width || 0;
-    let font = it.fontName || '';
+    const fontId = it.fontName || '';
+    // textContent.styles 在文字层一返回就已经有 fontFamily（monospace / sans-serif），
+    // 不用等 commonObjs 里的字体对象解析完，是认代码字体最稳的一条路。
+    const monoFamily = !!(styles[fontId] && /mono/i.test(styles[fontId].fontFamily || ''));
+    let font = fontId;
     if (fontCache && font) {
       if (!fontCache.has(font)) {
         let name = font;
@@ -232,6 +265,7 @@ export async function pageLines(page, pageH, mid, fontCache) {
       font,
       bold: /bold|black|heavy|semibold|demi/i.test(font),
       italic: /italic|oblique/i.test(font),
+      mono: monoFamily || MONO_FONT.test(font),
     });
   }
 
@@ -305,6 +339,8 @@ export async function pageLines(page, pageH, mid, fontCache) {
       ln.italic = ln.items.every((i) => i.italic);
       ln.font = ln.items[0].font;
       ln.text = joinItems(ln.items);
+      ln.raw = joinItemsRaw(ln.items);
+      ln.mono = ln.items.filter((i) => i.mono).length * 2 >= ln.items.length;
       ln.top = pageH - ln.base; // 基线的自上而下坐标
       ln.bbox = [ln.x0, ln.top - 0.8 * ln.size, ln.x1, ln.top + 0.25 * ln.size];
     }
@@ -632,6 +668,86 @@ export function markBullets(lines, marks) {
   }
 }
 
+const CODE_KEYWORD =
+  /\b(?:function|def|class|import|from|return|if|else|elif|for|while|switch|case|break|continue|const|let|var|public|private|protected|static|void|int|float|double|char|struct|enum|namespace|using|template|typename|package|func|fn|impl|match|async|await|yield|try|catch|throw|new|this|self|nil|null|true|false|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|#include|#define|console\.log|print\(|System\.out)\b/i;
+const CODE_MARK = /(?:\/\/|\/\*|\*\/|#\s|--\s|;\s*$|=>|->|::|<\/?[a-z][\w-]*>|[{}][\s;]*$)/i;
+const CODE_PUNCT = /[{}[\]();=<>+\-*/%&|^~!]/g;
+
+/** 一段是不是代码。等宽字体是最强信号；没有字体信息时看关键字、标点和行尾特征。 */
+function codeLike(p) {
+  if (!p.lines.length) return false;
+  const mono = p.lines.filter((l) => l.mono).length / p.lines.length;
+  const text = p.lines.map((l) => l.text).join('\n');
+  const nonSpace = text.replace(/\s/g, '');
+  if (!nonSpace) return false;
+  const punct = (nonSpace.match(CODE_PUNCT) || []).length / nonSpace.length;
+  let score = 0;
+  if (mono >= 0.6) score += 3;
+  else if (mono >= 0.3) score += 1;
+  if (CODE_MARK.test(text)) score += 1;
+  if (CODE_KEYWORD.test(text)) score += 2;
+  if (punct >= 0.12) score += 1;
+  // 中文正文里的括号/分号很多，句读也密；代码注释里出现中文则不重罚
+  if (/[，。；：？！]/.test(text)) score -= 2;
+  if (CJK.test(text)) score -= 1;
+  if (p.lines.length === 1 && text.length < 24) score -= 1;
+  return score >= 3;
+}
+
+/** 按行首 x 坐标还原代码缩进：同一段里最靠左的行当基准，其余按字符宽度折算空格。 */
+function codeTextFor(p) {
+  const lines = p.lines;
+  const base = Math.min(...lines.map((l) => l.x0));
+  // 等宽字体常见的前进宽度是 0.6 em（Courier / DejaVu / Menlo），用 0.6 量缩进
+  // 比 0.55 更接近纸面；0.55 会把 8 个空格算成 9 个。
+  const charW = median(lines.map((l) => l.size * 0.6)) || 6;
+  return lines
+    .map((l) => {
+      const ind = Math.max(0, Math.min(24, Math.round((l.x0 - base) / charW)));
+      const raw = (l.raw != null ? l.raw : l.text).replace(/^\s+/, '');
+      return ' '.repeat(ind) + raw;
+    })
+    .join('\n');
+}
+
+function guessCodeLang(text) {
+  if (/#include|std::|int\s+main\s*\(|cout\s*<</.test(text)) return 'cpp';
+  if (/^\s*(?:def|class)\s+\w+|^\s*(?:from|import)\s+\w+|print\s*\(/m.test(text)) return 'python';
+  if (/\b(?:public|private)\s+(?:static\s+)?(?:class|void|int|String)\b|System\.out/.test(text)) return 'java';
+  if (/^\s*(?:SELECT|INSERT|UPDATE|DELETE|CREATE)\b/im.test(text)) return 'sql';
+  if (/^\s*(?:package|func)\s+\w+|:=\s*/.test(text)) return 'go';
+  if (/\bfn\s+\w+|let\s+mut\b|println!/.test(text)) return 'rust';
+  if (/\bfunction\b|=>|console\.log|\bconst\s+\w+\s*=/.test(text)) return 'javascript';
+  if (/^\s*(?:#!|\$ |sudo |npm |git )/m.test(text)) return 'bash';
+  return '';
+}
+
+/** 缩进不同的代码行会被左边界规则拆成几段；行距还连着就并回一个代码块。 */
+function mergeCodeParas(paras) {
+  const out = [];
+  for (const p of paras) {
+    const a = out[out.length - 1];
+    if (a && a.code && p.code) {
+      const gap = p.top - a.bottom;
+      const ox = Math.max(0, Math.min(a.bbox[2], p.bbox[2]) - Math.max(a.bbox[0], p.bbox[0]));
+      const minW = Math.max(1, Math.min(width(a.bbox), width(p.bbox)));
+      if (gap >= -2 && gap <= 3.2 * Math.max(a.size, p.size) && ox >= 0.5 * minW) {
+        a.lines.push(...p.lines);
+        a.text = squeeze(a.lines.map((l) => l.text).join(' '));
+        a.bbox = union(a.bbox, p.bbox);
+        a.bottom = p.bottom;
+        a.nLines = a.lines.length;
+        a.size = Math.max(a.size, p.size);
+        a.codeText = codeTextFor(a);
+        a.lang = guessCodeLang(a.codeText);
+        continue;
+      }
+    }
+    out.push(p);
+  }
+  return out;
+}
+
 /**
  * 把行拼成段落。
  * 关键点：按「左边界」分流。一页上可能同时存在通栏正文、图旁窄栏文字、图注，
@@ -664,9 +780,11 @@ export function buildParagraphs(lines, col) {
     const thr = CFG.paraGap * local;
     const sizeJump = ref ? Math.abs(ref.size - ln.size) > 1 : false;
     const bullet = isBullet(ln.text) || ln.mark;
+    // 等宽字体和比例字体交替出现时一定是不同的内容（代码和正文），不能并成一段
+    const monoJump = !!(ref && ref.mono !== ln.mono && (ref.mono || ln.mono));
     // 上一行没排满才更像段落结束
     const endedShort = !col || !ref || ref.x1 < col[1] - 0.12 * colW;
-    const newPara = !cur || sizeJump || bullet || (gap > thr && (endedShort || gap > 1.9 * pitch));
+    const newPara = !cur || sizeJump || bullet || monoJump || (gap > thr && (endedShort || gap > 1.9 * pitch));
     if (newPara) {
       cur = { lines: [], side: ln.side, base: ln.base, size: ln.size, pitch };
       paras.push(cur);
@@ -695,8 +813,13 @@ export function buildParagraphs(lines, col) {
     p.num = /^\(?\d{1,2}[.)、]|^\(?[a-z][.)]\s/.test(p.text);
     if (p.bullet && !p.num) p.text = p.text.replace(/^[•●▪‣◦]\s*/, '').trim();
     p.nLines = p.lines.length;
+    p.code = codeLike(p);
+    if (p.code) {
+      p.codeText = codeTextFor(p);
+      p.lang = guessCodeLang(p.codeText);
+    }
   }
-  return paras;
+  return mergeCodeParas(paras);
 }
 
 /** 用一组行重建段落对象（拆分被 OCR 并进正文的编号标题时用）。 */
@@ -1173,9 +1296,18 @@ export async function convertPdf(pdfDoc, env = {}) {
   const n = pdfDoc.numPages;
   const prog = env.onProgress || (() => {});
   const fontCache = new Map();
+  // 用户导入时选的类型。自动识别在大多数书上够用；认错时用它可以强行按
+  // 双语 / 单语 / 影印版解析，省得整本书导入完才发现排版是错的。
+  const kind = env.kind || 'auto';
+  const forcedDual = kind === 'dual';
+  const forcedMono = kind === 'mono' || kind === 'mono-zh' || kind === 'mono-en';
+  const forcedScan = kind === 'scan';
 
   const layout = await detectLayout(pdfDoc);
-  const mid = env.mid !== undefined ? env.mid : layout.mid;
+  let mid = env.mid !== undefined ? env.mid : layout.mid;
+  // 强行双语：自动找中缝失败时退回页宽一半。BabelDOC 的双语版通常就是从中间拼的。
+  if (forcedDual && mid == null) mid = layout.pageW / 2;
+  if (forcedMono) mid = null;
   const pageH = layout.pageH;
 
   // ---- pass 1: 文字层 + 图形层
@@ -1188,7 +1320,14 @@ export async function convertPdf(pdfDoc, env = {}) {
     ]);
     // 整页就是一张扫描图 → 影印版。它的文字层（如果有）是 OCR 出来的，
     // 字体、字号、基线都带抖，后面要走专用版面逻辑。
-    const scan = gfx.imgs.some((r) => width(r) >= 0.9 * layout.pageW && height(r) >= 0.85 * pageH);
+    // 用户手动选了「影印版」时把门槛放宽一点：有些扫描件整页底图被切成了几块，
+    // 或者四周留了白边，自动检测会差几个百分点。
+    const bigImgs = groupRects(gfx.imgs);
+    const fullPage = (share) =>
+      bigImgs.some((r) => width(r) >= share * layout.pageW && height(r) >= (share - 0.05) * pageH);
+    const scan =
+      fullPage(0.9) ||
+      (forcedScan && (fullPage(0.75) || (!lines.L.length && !lines.R.length && bigImgs.length > 0)));
     if (scan) {
       for (const side of ['L', 'R']) {
         for (const ln of lines[side]) ln.text = cleanOcrText(ln.text);
@@ -1231,7 +1370,8 @@ export async function convertPdf(pdfDoc, env = {}) {
 
   // ---- pass 2: 逐页生成块
   const blocks = [];
-  const stats = { pages: n, dual: mid != null, mid, bodySize, scan: pages.filter((p) => p.scan).length, paras: 0, paired: 0, missing: 0, figs: 0, tables: 0, boxes: 0 };
+  const stats = { pages: n, kind, dual: mid != null, mid, bodySize, scan: pages.filter((p) => p.scan).length, paras: 0, paired: 0, missing: 0, figs: 0, tables: 0, boxes: 0 };
+  if (forcedDual && layout.mid == null) stats.midFallback = true;
 
   for (let pi = 0; pi < pages.length; pi++) {
     const P = pages[pi];
@@ -1445,6 +1585,8 @@ export async function convertPdf(pdfDoc, env = {}) {
           else if (p.bullet) p.type = 'li';
           else p.type = 'p';
         }
+        // 代码优先于标题/正文分类：等宽字体的短行很容易被字号规则误判成标题
+        if (p.code) p.type = 'code';
       }
     }
 
@@ -1613,12 +1755,25 @@ export async function convertPdf(pdfDoc, env = {}) {
       else if (mid != null) stats.missing++;
       // DRM 水印（「Sold to xxx@yyy」）不是正文，丢掉
       if (/^sold to\b/i.test(e.text.trim()) || (e.text.length < 60 && /[\w.+-]+@[\w-]+\.[\w.]+/.test(e.text))) continue;
+      const codePara = enList.find((p) => p.code) || null;
       pageItems.push({
-        type: e.type === 'h' ? 'h' : e.type === 'caption' ? 'caption' : e.type === 'note' ? 'note' : e.type === 'li' ? 'li' : 'p',
+        type: codePara
+          ? 'code'
+          : e.type === 'h'
+            ? 'h'
+            : e.type === 'caption'
+              ? 'caption'
+              : e.type === 'note'
+                ? 'note'
+                : e.type === 'li'
+                  ? 'li'
+                  : 'p',
         num: !!e.num,
         size: e.size,
         en: enList.map((p) => p.text).join('\n'),
         zh: zhText || null,
+        code: codePara ? codePara.codeText || enList.map((p) => p.text).join('\n') : null,
+        lang: codePara ? codePara.lang || '' : null,
         page: P.pageNo,
         bbox: enList.map((p) => p.bbox).reduce(union),
         zhBbox: zhList.length ? zhList.map((p) => p.bbox).reduce(union) : null,
@@ -1645,6 +1800,7 @@ export async function convertPdf(pdfDoc, env = {}) {
         bbox: r.bbox,
         imgs: {},
         caption: null,
+        latex: null,
         side: r.side,
       };
       for (const rr of paired ? [r, r.twin] : [r]) {
@@ -1707,6 +1863,9 @@ export async function convertPdf(pdfDoc, env = {}) {
       }
     }
     lang = cjk >= latin ? 'zh' : 'en';
+    // 用户选了「单语中文 / 单语英文」就按他说的来；自动模式仍按字符数判断。
+    if (kind === 'mono-zh') lang = 'zh';
+    else if (kind === 'mono-en') lang = 'en';
     if (lang === 'zh') {
       for (const b of blocks) {
         if (b.en != null && b.zh == null) {
@@ -1811,5 +1970,5 @@ export async function convertPdf(pdfDoc, env = {}) {
     }
   }
 
-  return { title, chapters, stats, pageSize: [layout.pageW, pageH], mid, mono: mid == null, lang };
+  return { title, chapters, stats, pageSize: [layout.pageW, pageH], mid, mono: mid == null, lang, kind };
 }

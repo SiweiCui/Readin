@@ -12,6 +12,7 @@
   "type": "commonjs",
   "dependencies": {
     "esbuild": "^0.24.0",
+    "katex": "^0.16.47",
     "pdfjs-dist": "^4.10.38",
     "playwright-core": "^1.49.1"
   }

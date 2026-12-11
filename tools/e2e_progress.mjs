@@ -23,6 +23,8 @@ const MIME = {
   '.bcmap': 'application/octet-stream',
   '.pfb': 'application/octet-stream',
   '.ttf': 'font/ttf',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
 };
 
 const server = http.createServer((req, res) => {
@@ -94,7 +96,9 @@ const toShelf = async () => {
 // ---------------------------------------------------------------- 导入
 await page.goto(`${base}/index.html`);
 await page.waitForSelector('#shelf:not(.hidden)');
-const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#btnImport')]);
+await page.click('#btnImport');
+await page.waitForSelector('#importDlg:not(.hidden)');
+const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#importDlg [data-kind="auto"]')]);
 await chooser.setFiles(pdfPath);
 await page.waitForSelector('#reader:not(.hidden)', { timeout: 600000 });
 await page.waitForTimeout(800);

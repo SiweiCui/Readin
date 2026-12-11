@@ -24,7 +24,9 @@ const page = await ctx.newPage();
 const errors=[]; page.on('pageerror',e=>errors.push(e.message));
 await page.goto(`http://127.0.0.1:${port}/index.html`);
 await page.waitForSelector('#shelf:not(.hidden)');
-const [ch] = await Promise.all([page.waitForEvent('filechooser'), page.click('#btnImport')]);
+await page.click('#btnImport');
+await page.waitForSelector('#importDlg:not(.hidden)');
+const [ch] = await Promise.all([page.waitForEvent('filechooser'), page.click('#importDlg [data-kind="auto"]')]);
 await ch.setFiles(pdfPath);
 await page.waitForSelector('#reader:not(.hidden)',{timeout:600000});
 

@@ -50,7 +50,7 @@ run() {
 
 # 样本 PDF 入库在 tools/fixtures/，构建时不会重新生成（Chromium 每次打印出来的字节都不一样）；
 # 端到端默认跑自带的双语样本，想拿真书过一遍就 PDF=/path/to/book.pdf ./build_apk.sh
-for f in dual.compare.pdf mono-zh.pdf mono-en.pdf; do
+for f in dual.compare.pdf mono-zh.pdf mono-en.pdf code.pdf; do
   [ -f "tools/fixtures/$f" ] || { echo "✗ 缺 tools/fixtures/$f：跑 node tools/make_fixtures.mjs 生成后一起提交" >&2; exit 1; }
 done
 [ -f tools/fixtures/scan.ocr.pdf ] || { echo "✗ 缺 tools/fixtures/scan.ocr.pdf：跑 node tools/make_scan_fixture.mjs 生成后一起提交" >&2; exit 1; }
@@ -68,6 +68,8 @@ run e2e_drive    tools/e2e_drive.mjs    "$PDF"
 run e2e_progress tools/e2e_progress.mjs "$PDF"
 run e2e_mono     tools/e2e_mono.mjs
 run e2e_scan     tools/e2e_scan.mjs
+run e2e_code     tools/e2e_code.mjs
+run e2e_ai       tools/e2e_ai.mjs
 
 # 方框检查不打 OK/FAIL，单独看扫描结果里的私用区字符和替换字符数
 out=$(node tools/chk_boxes.mjs "$PDF" 2>&1) || { echo "$out"; echo "✗ chk_boxes 运行失败" >&2; exit 1; }

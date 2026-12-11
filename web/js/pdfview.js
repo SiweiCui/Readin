@@ -131,3 +131,37 @@ export async function renderPage(pdfDoc, pageNo, maxW) {
   }
   return blob;
 }
+
+/**
+ * 渲染一整页成 JPEG，给多模态模型看图用。
+ * 体积控制到 100–400 KB：再大模型也会自己缩，白花带宽和 tokens。
+ * 返回 { mediaType, data(base64), width, height }。
+ */
+export async function renderPageJpeg(pdfDoc, pageNo, maxW = 1200, quality = 0.82) {
+  const page = await pdfDoc.getPage(pageNo);
+  const base = page.getViewport({ scale: 1 });
+  const s = Math.min(2.5, maxW / base.width);
+  const viewport = page.getViewport({ scale: s });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.ceil(viewport.width));
+  canvas.height = Math.max(1, Math.ceil(viewport.height));
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvasContext: ctx, viewport }).promise;
+  const dataUrl = canvas.toDataURL('image/jpeg', quality);
+  try {
+    page.cleanup();
+  } catch (e) {
+    /* ignore */
+  }
+  const comma = dataUrl.indexOf(',');
+  const out = {
+    mediaType: 'image/jpeg',
+    data: comma >= 0 ? dataUrl.slice(comma + 1) : '',
+    width: canvas.width,
+    height: canvas.height,
+  };
+  canvas.width = canvas.height = 1;
+  return out;
+}

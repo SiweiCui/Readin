@@ -26,6 +26,8 @@ const MIME = {
   '.bcmap': 'application/octet-stream',
   '.pfb': 'application/octet-stream',
   '.ttf': 'font/ttf',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
 };
 
 const server = http.createServer((req, res) => {
@@ -62,7 +64,9 @@ await page.waitForSelector('#shelf:not(.hidden)', { timeout: 30000 });
 for (const c of CASES) {
   const tag = path.basename(c.pdf, '.pdf');
   console.log(`--- ${tag}（期望 ${c.lang}）`);
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#btnImport')]);
+  await page.click('#btnImport');
+  await page.waitForSelector('#importDlg:not(.hidden)');
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#importDlg [data-kind="auto"]')]);
   await chooser.setFiles(c.pdf);
   await page.waitForSelector('#reader:not(.hidden)', { timeout: 600000 });
   await page.waitForTimeout(400);

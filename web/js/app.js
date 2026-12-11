@@ -1,16 +1,30 @@
 // Readin —— 把 pdf2zh 的双语对照 PDF 变成手机上的电子书
 import { convertPdf, CFG, PARSER_VERSION } from './convert.js';
-import { openPdf, closePdf, renderCrop, renderPage, pdfjsLib } from './pdfview.js';
+import { openPdf, closePdf, renderCrop, renderPage, renderPageJpeg, pdfjsLib } from './pdfview.js';
+import katex from 'katex';
 import * as db from './db.js';
 import * as nio from './notesio.js';
 import * as gs from './gitsync.js';
 import * as sync from './sync.js';
 import * as drive from './drive.js';
 import * as driveauth from './driveauth.js';
+import * as llm from './llm.js';
 import { sha256Hex, formatBytes } from './hash.js';
 
 const $ = (s) => document.querySelector(s);
 const Android = window.Android || null;
+
+// 导入类型：自动识别之外，允许用户指定版面。自动检测在双语/单语上通常够用，
+// 但影印件、被裁过边的扫描页、或者两栏分得不整齐的 PDF 会认错，这时候就让用户兜底。
+const IMPORT_KIND_LABEL = {
+  auto: '自动识别',
+  dual: '双语对照',
+  'mono-zh': '单语中文',
+  'mono-en': '单语英文',
+  scan: '影印版',
+  mono: '单语',
+};
+let pendingImportKind = 'auto';
 
 const S = {
   meta: null,
@@ -51,6 +65,14 @@ const DEF = {
     email: '',
     folderId: '',
   },
+  llm: {
+    provider: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4o-mini',
+    apiKey: '',
+    scope: 'chapter',
+    maxPages: 20,
+  },
 };
 
 function loadSettings() {
@@ -60,6 +82,7 @@ function loadSettings() {
     // 嵌套对象要单独合：老版本存下来的 sync 没有新字段，直接展开会把默认值整个盖掉
     out.sync = { ...DEF.sync, ...(saved.sync || {}) };
     out.drive = { ...DEF.drive, ...(saved.drive || {}) };
+    out.llm = { ...DEF.llm, ...(saved.llm || {}) };
     return out;
   } catch (e) {
     return { ...DEF };
@@ -140,7 +163,8 @@ async function renderShelf() {
     meta.innerHTML = `<div class="book-name"></div><div class="book-sub"></div><div class="book-bar"><i style="width:${pct}%"></i></div>`;
     meta.querySelector('.book-name').textContent = b.title || '未命名';
     const st = b.stats || {};
-    const parts = [`${st.pages || '?'} 页`, `${st.figs || 0} 图`, `${st.tables || 0} 表`];
+    const kindLabel = IMPORT_KIND_LABEL[b.kind] || (b.mono ? (b.lang === 'zh' ? '单语中文' : '单语英文') : '双语对照');
+    const parts = [kindLabel, `${st.pages || '?'} 页`, `${st.figs || 0} 图`, `${st.tables || 0} 表`];
     if (st.formulas) parts.push(`${st.formulas} 公式`);
     parts.push(`已读 ${pct}%`);
     meta.querySelector('.book-sub').textContent = parts.join(' · ');
@@ -190,8 +214,43 @@ function setProgress(done, total, stage) {
     stage === 'text' ? `读取文字层 ${done}/${total}` : stage === 'layout' ? `排版与裁图 ${done - total / 2}/${total / 2}` : `${done}/${total}`;
 }
 
+// ---- 导入类型选择
+function openImportDlg() {
+  pendingImportKind = 'auto';
+  const d = $('#importDlg');
+  if (!d) return;
+  d.classList.remove('hidden');
+  d.querySelectorAll('[data-kind]').forEach((b) => b.classList.toggle('on', b.dataset.kind === 'auto'));
+}
+
+function closeImportDlg() {
+  const d = $('#importDlg');
+  if (d) d.classList.add('hidden');
+}
+
+function chooseImportKind(kind) {
+  pendingImportKind = kind || 'auto';
+  closeImportDlg();
+  if (Android) {
+    Android.pickPdf();
+    return;
+  }
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = 'application/pdf';
+  inp.onchange = async () => {
+    const f = inp.files[0];
+    if (!f) return;
+    const k = pendingImportKind;
+    pendingImportKind = 'auto';
+    importPdf({ bytes: new Uint8Array(await f.arrayBuffer()), name: f.name, kind: k });
+  };
+  inp.click();
+}
+
 async function importPdf(source) {
   const id = newId();
+  const kind = source.kind || 'auto';
   S.cancel = false;
   S.imgSeq = 0;
   showLoading('正在转换…');
@@ -221,6 +280,7 @@ async function importPdf(source) {
     doc = await openPdf(data);
     const book = await convertPdf(doc, {
       OPS: pdfjsLib.OPS,
+      kind,
       title: (source.name || '').replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim(),
       onProgress: (done, total, stage) => {
         if (S.cancel) throw new Error('cancelled');
@@ -248,11 +308,13 @@ async function importPdf(source) {
       /* 封面失败不影响正文 */
     }
 
-    // 两版都没裁出图的块直接去掉
+    // 两版都没裁出图的块直接去掉；AI 复检给了 LaTeX 的公式没有图也要留着
     for (const ch of book.chapters) {
-      ch.blocks = ch.blocks.filter(
-        (b) => (b.type !== 'fig' && b.type !== 'table' && b.type !== 'formula') || b.imgs.en || b.imgs.zh,
-      );
+      ch.blocks = ch.blocks.filter((b) => {
+        if (b.type !== 'fig' && b.type !== 'table' && b.type !== 'formula') return true;
+        const hasImg = b.imgs && (b.imgs.en || b.imgs.zh);
+        return hasImg || (b.type === 'formula' && !!b.latex);
+      });
     }
 
     // 中英两版图完全一样时（纯照片）只留一张，省得上下出现两张相同的图
@@ -299,6 +361,7 @@ async function importPdf(source) {
       fingerprint,
       mono: !!book.mono,
       lang: book.lang || null,
+      kind: book.kind || kind,
       parserVersion: PARSER_VERSION,
       sourceHash,
       sourceSize,
@@ -465,13 +528,119 @@ function renderReader() {
   renderNotes();
 }
 
+// KaTeX 只接受纯 LaTeX；模型有时会带着 $...$ / \[...\] 返回，先剥掉。
+function cleanLatex(s) {
+  return String(s || '')
+    .trim()
+    .replace(/^\$\$?/, '')
+    .replace(/\$\$?$/, '')
+    .replace(/^\\\[/, '')
+    .replace(/\\\]$/, '')
+    .trim();
+}
+
+function mountMath(node, latex) {
+  try {
+    katex.render(cleanLatex(latex), node, {
+      displayMode: true,
+      throwOnError: false,
+      trust: false,
+      strict: 'ignore',
+    });
+    return true;
+  } catch (e) {
+    console.warn('KaTeX 渲染失败：', e && e.message);
+    return false;
+  }
+}
+
+function appendCaption(el, b) {
+  if (!b.caption) return;
+  const cap = document.createElement('div');
+  cap.className = 'cap' + (b.caption.zh ? '' : ' en-only');
+  if (b.caption.zh) {
+    const z = document.createElement('span');
+    z.className = 'zh';
+    z.textContent = b.caption.zh;
+    cap.appendChild(z);
+  }
+  if (b.caption.en) {
+    const e = document.createElement('span');
+    e.className = 'en';
+    e.textContent = b.caption.en;
+    cap.appendChild(e);
+  }
+  el.appendChild(cap);
+}
+
+function codeEl(b, i) {
+  const el = document.createElement('div');
+  el.className = 'blk code';
+  el.dataset.i = i;
+  const wrap = document.createElement('div');
+  wrap.className = 'code-wrap';
+  const head = document.createElement('div');
+  head.className = 'code-head';
+  const lang = document.createElement('span');
+  lang.className = 'code-lang';
+  lang.textContent = b.lang || 'code';
+  const copy = document.createElement('button');
+  copy.className = 'txt-btn code-copy';
+  copy.textContent = '复制';
+  copy.onclick = async (ev) => {
+    ev.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(b.code || '');
+      toast('已复制代码');
+    } catch (e) {
+      toast('复制失败，长按选择代码复制');
+    }
+  };
+  head.append(lang, copy);
+  const pre = document.createElement('pre');
+  pre.className = 'code-block';
+  const code = document.createElement('code');
+  code.className = 'code-text';
+  code.textContent = b.code || '';
+  pre.appendChild(code);
+  wrap.append(head, pre);
+  el.appendChild(wrap);
+  appendAnnos(el, i);
+  return el;
+}
+
 function blockEl(b, i) {
   const el = document.createElement('div');
   el.className =
     'blk ' + b.type + (b.type === 'h' ? ' h' + (b.level || 2) : '') + (b.num ? ' li-num' : '');
   el.dataset.i = i;
 
+  if (b.type === 'code' && b.code) return codeEl(b, i);
+
+  // AI 复检/OCR 给出 LaTeX 的公式优先用 KaTeX；没有 LaTeX 时仍显示原公式截图
+  if (b.type === 'formula' && b.latex) {
+    const math = document.createElement('div');
+    math.className = 'math-block';
+    if (mountMath(math, b.latex)) {
+      el.appendChild(math);
+      appendCaption(el, b);
+      appendAnnos(el, i);
+      return el;
+    }
+    // 解析失败且没有图可退：至少把 LaTeX 原文留下
+    if (!b.imgs || (!b.imgs.en && !b.imgs.zh)) {
+      const pre = document.createElement('pre');
+      pre.className = 'math-raw';
+      pre.textContent = b.latex;
+      el.appendChild(pre);
+      appendCaption(el, b);
+      appendAnnos(el, i);
+      return el;
+    }
+  }
+
   if (b.type === 'fig' || b.type === 'table' || b.type === 'formula') {
+    b.imgs = b.imgs || {};
     if (!b.imgs.zh && b.imgs.en) el.classList.add('en-only');
     const sides = [];
     if (b.imgs.zh) sides.push('zh');
@@ -496,23 +665,7 @@ function blockEl(b, i) {
       wrap.appendChild(img);
       el.appendChild(wrap);
     }
-    if (b.caption) {
-      const cap = document.createElement('div');
-      cap.className = 'cap' + (b.caption.zh ? '' : ' en-only');
-      if (b.caption.zh) {
-        const z = document.createElement('span');
-        z.className = 'zh';
-        z.textContent = b.caption.zh;
-        cap.appendChild(z);
-      }
-      if (b.caption.en) {
-        const e = document.createElement('span');
-        e.className = 'en';
-        e.textContent = b.caption.en;
-        cap.appendChild(e);
-      }
-        el.appendChild(cap);
-    }
+    appendCaption(el, b);
     appendAnnos(el, i);
     return el;
   }
@@ -1455,7 +1608,7 @@ async function downloadRemote(item) {
   try {
     const got = await drive.downloadBook(ctx, item, setDriveProgress);
     hideLoading();
-    await importPdf({ bytes: got.bytes, name: item.name || (item.title ? item.title + '.pdf' : 'book.pdf'), drive: item });
+    await importPdf({ bytes: got.bytes, name: item.name || (item.title ? item.title + '.pdf' : 'book.pdf'), drive: item, kind: item.kind || 'auto' });
   } catch (e) {
     hideLoading();
     toast('下载失败：' + drive.describeError(e), 4500);
@@ -1508,14 +1661,14 @@ function pickSourceFor(b) {
   inp.click();
 }
 
-async function attachSource(bookId, bytes, name) {
+async function attachSource(bookId, bytes, name, opts = {}) {
   try {
     const b = await db.getBook(bookId);
-    if (!b) return;
+    if (!b) return false;
     const hash = await sha256Hex(bytes);
     if (b.sourceHash && b.sourceHash !== hash && !confirm('选中的 PDF 和这本书原来的不是同一份，仍然用它来同步吗？')) {
       pendingUploadId = null;
-      return;
+      return false;
     }
     showLoading('正在保存原 PDF…');
     await db.putFile(bookId, new Blob([bytes], { type: 'application/pdf' }), { name: name || b.title + '.pdf' });
@@ -1530,11 +1683,13 @@ async function attachSource(bookId, bytes, name) {
     const wantUpload = pendingUploadId === bookId;
     pendingUploadId = null;
     if (wantUpload) await uploadLocalBook(nb);
-    else toast('已保存原 PDF，现在可以上传了');
+    else if (!opts.quiet) toast('已保存原 PDF，现在可以上传了');
+    return true;
   } catch (e) {
     hideLoading();
     pendingUploadId = null;
     toast('保存原 PDF 失败：' + (e && e.message ? e.message : e), 4000);
+    return false;
   }
 }
 
@@ -1912,6 +2067,472 @@ function updateProgress() {
   }, 800);
 }
 
+// ------------------------------------------------------------------ AI 复检
+// 流程：设置接口 → 逐页渲染图片 + 收集这一页的块 → 模型返回 JSON 修改 → 预览勾选 → 写回
+// 只改解析结果，不动原 PDF。API Key 和设置只在 LocalStorage，不参与批注同步 / 云同步。
+let aiCtl = null;
+let aiRun = null; // { pages, results:[{page, note, corrections}], done }
+let aiPreview = null; // 拍平的 corrections，id = 全书块序号
+let pendingAiSource = ''; // 安卓壳里等用户选完原 PDF，再接着复检
+
+function defaultAiCfg() {
+  return { ...DEF.llm, ...(S.settings.llm || {}) };
+}
+
+function fillAiDlg() {
+  const cfg = defaultAiCfg();
+  $('#aiProvider').value = cfg.provider === 'anthropic' ? 'anthropic' : 'openai';
+  $('#aiBaseUrl').value = cfg.baseUrl || '';
+  $('#aiModel').value = cfg.model || '';
+  $('#aiKey').value = cfg.apiKey || '';
+  $('#aiScope').value = cfg.scope || 'chapter';
+  $('#aiMaxPages').value = cfg.maxPages || 20;
+}
+
+function openAiDlg() {
+  closePanels();
+  const d = $('#aiDlg');
+  if (!d) return;
+  fillAiDlg();
+  const note = $('#aiNote');
+  note.classList.remove('err');
+  if (!S.meta) note.textContent = '先打开一本书。';
+  else if (!S.meta.hasSource) {
+    note.textContent = '这本书没有在本机保留原 PDF。AI 复检需要把页面渲染成图片：选一次原文件，会保存到本机，以后不用再选。';
+  } else {
+    const pages = (S.meta.stats && S.meta.stats.pages) || '?';
+    note.textContent = `当前《${S.meta.title}》，共 ${pages} 页。Key 只存在这台设备的本地设置里，不参与批注同步。`;
+  }
+  const run = d.querySelector('[data-act="run"]');
+  if (run) run.textContent = S.meta && !S.meta.hasSource ? '选择原 PDF 并复检' : '开始复检';
+  d.classList.remove('hidden');
+}
+
+/** 没有原 PDF 时，先让用户选一次；存进 files 表以后就不用再选。 */
+function pickAiSource() {
+  if (!S.meta) return;
+  if (Android) {
+    pendingAiSource = S.meta.id;
+    closeAiDlg();
+    Android.pickSource(S.meta.id);
+    return;
+  }
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = 'application/pdf';
+  inp.onchange = async () => {
+    const f = inp.files[0];
+    if (!f) return;
+    const bookId = S.meta && S.meta.id;
+    if (!bookId) return;
+    try {
+      const ok = await attachSource(bookId, new Uint8Array(await f.arrayBuffer()), f.name, { quiet: true });
+      if (ok && S.meta && S.meta.id === bookId) {
+        toast('已保存原 PDF，开始复检');
+        runAiReview();
+      }
+    } catch (e) {
+      toast('读取原 PDF 失败：' + (e && e.message ? e.message : e), 4000);
+    }
+  };
+  inp.click();
+}
+
+function closeAiDlg() {
+  const d = $('#aiDlg');
+  if (d) d.classList.add('hidden');
+}
+
+function aiProviderChanged() {
+  const p = $('#aiProvider').value === 'anthropic' ? 'anthropic' : 'openai';
+  const def = llm.LLM_DEFAULTS[p];
+  const defaults = Object.values(llm.LLM_DEFAULTS);
+  const base = $('#aiBaseUrl');
+  const model = $('#aiModel');
+  const b = base.value.trim();
+  const m = model.value.trim();
+  // 只在用户没改过默认值的时候跟着接口切换，别把自定义的代理地址冲掉
+  if (!b || defaults.some((d) => d.baseUrl === b)) base.value = def.baseUrl;
+  if (!m || defaults.some((d) => d.model === m)) model.value = def.model;
+}
+
+function readAiCfg() {
+  return {
+    provider: $('#aiProvider').value === 'anthropic' ? 'anthropic' : 'openai',
+    baseUrl: $('#aiBaseUrl').value.trim(),
+    model: $('#aiModel').value.trim(),
+    apiKey: $('#aiKey').value.trim(),
+    scope: $('#aiScope').value,
+    maxPages: Math.max(1, Math.min(500, Number($('#aiMaxPages').value) || 20)),
+  };
+}
+
+function saveAiSettings(quiet) {
+  const cfg = readAiCfg();
+  const note = $('#aiNote');
+  if (!cfg.apiKey) {
+    note.textContent = '还需要填 API Key。';
+    note.classList.add('err');
+    return null;
+  }
+  S.settings.llm = { ...(S.settings.llm || {}), ...cfg };
+  saveSettings();
+  if (quiet) toast('AI 设置已保存');
+  return cfg;
+}
+
+/** 当前范围对应哪些 PDF 页。范围在设置里，按当前阅读位置算。 */
+function aiScopeInfo() {
+  const total = Math.max(
+    1,
+    (S.meta && S.meta.stats && S.meta.stats.pages) || (S.book && S.book.stats && S.book.stats.pages) || 1,
+  );
+  const scope = (S.settings.llm && S.settings.llm.scope) || 'chapter';
+  const i = currentIndex();
+  const curPage = (S.blocks[i] && S.blocks[i].page) || 1;
+  if (scope === 'page') return { scope, pages: [curPage], total };
+  if (scope === 'book') return { scope, pages: Array.from({ length: total }, (_, k) => k + 1), total };
+  const ci = S.blocks[i] ? S.blocks[i]._ci : 0;
+  const set = new Set();
+  for (const b of S.blocks) if (b._ci === ci && b.page) set.add(b.page);
+  const pages = [...set].sort((a, b) => a - b);
+  return { scope, pages: pages.length ? pages : [curPage], total };
+}
+
+function aiRunStatus(text, done, total, isErr) {
+  $('#aiRunText').textContent = text;
+  $('#aiRunText').classList.toggle('err', !!isErr);
+  $('#aiRunBar').style.width = total ? Math.max(0, Math.min(100, Math.round((done / total) * 100))) + '%' : '0%';
+  $('#aiRunCancel').classList.toggle('hidden', !!isErr);
+  $('#aiRunClose').classList.toggle('hidden', !isErr);
+}
+
+function closeAiRunDlg() {
+  const d = $('#aiRunDlg');
+  if (d) d.classList.add('hidden');
+}
+
+function cancelAiRun() {
+  if (aiCtl) aiCtl.abort(new Error('cancelled'));
+  closeAiRunDlg();
+  toast('已取消 AI 复检');
+}
+
+async function runAiReview() {
+  if (!S.meta) return;
+  const cfg = saveAiSettings(false);
+  if (!cfg) return;
+  if (!S.meta.hasSource) {
+    // AI 复检要把页面重新渲染成图片，必须拿到原 PDF。选中后 attachSource 会把它
+    // 存进本机（以后云同步也能直接用），然后重新进入这个函数。
+    pickAiSource();
+    return;
+  }
+  const scopeInfo = aiScopeInfo();
+  const pages = scopeInfo.pages.slice(0, cfg.maxPages);
+  if (!pages.length) return toast('当前范围里没有可复检的页');
+  closeAiDlg();
+
+  const local = { pages, results: [], done: 0 };
+  const ctl = new AbortController();
+  aiCtl = ctl;
+  aiRun = local;
+  $('#aiReviewDlg').classList.add('hidden');
+  $('#aiRunDlg').classList.remove('hidden');
+  aiRunStatus(`准备复检 ${pages.length} 页…`, 0, pages.length);
+
+  let doc = null;
+  try {
+    const file = await db.getFile(S.meta.id);
+    if (!file || !file.blob || !file.blob.size) throw new llm.LLMError('source', '本机没有这本书的原 PDF');
+    // openPdf 会把 buffer 转移给 worker，所以每次从 Blob 里新取一份
+    doc = await openPdf(new Uint8Array(await file.blob.arrayBuffer()));
+    for (let k = 0; k < pages.length; k++) {
+      if (ctl.signal.aborted) throw new llm.LLMError('network', '已取消');
+      const pageNo = pages[k];
+      aiRunStatus(`第 ${pageNo} 页：渲染页面…`, k, pages.length);
+      const image = await renderPageJpeg(doc, pageNo, 1200, 0.82);
+      const blocks = [];
+      S.blocks.forEach((b, i) => {
+        if (b.page === pageNo) blocks.push(llm.blockPayload(b, i));
+      });
+      if (!blocks.length) {
+        aiRunStatus(`第 ${pageNo} 页没有文字块，跳过`, k + 1, pages.length);
+        continue;
+      }
+      aiRunStatus(`第 ${pageNo} 页：模型复检中…（${blocks.length} 个块）`, k, pages.length);
+      const out = await llm.reviewPage(cfg, { pageNo, blocks, image, signal: ctl.signal });
+      local.results.push({ page: pageNo, note: out.note, corrections: out.corrections });
+      aiRunStatus(`第 ${pageNo} 页：${out.corrections.length} 处建议`, k + 1, pages.length);
+    }
+    await closePdf(doc);
+    doc = null;
+    const total = local.results.reduce((n, r) => n + r.corrections.length, 0);
+    if (!total) {
+      aiRunStatus(`复检完成：${pages.length} 页没有发现要改的地方`, pages.length, pages.length);
+      setTimeout(() => {
+        if (aiRun === local && !ctl.signal.aborted) closeAiRunDlg();
+      }, 900);
+      return;
+    }
+    const cut = scopeInfo.pages.length > pages.length ? `（范围共 ${scopeInfo.pages.length} 页，只查了前 ${pages.length} 页）` : '';
+    aiRunStatus(`复检完成：${pages.length} 页，${total} 处建议${cut}`, pages.length, pages.length);
+    setTimeout(() => {
+      if (aiRun === local && !ctl.signal.aborted) {
+        closeAiRunDlg();
+        openAiPreview();
+      }
+    }, 450);
+  } catch (e) {
+    if (doc) await closePdf(doc).catch(() => {});
+    if (ctl.signal.aborted) {
+      closeAiRunDlg();
+      return;
+    }
+    console.warn('AI 复检失败：', e);
+    const n = local.results.reduce((x, r) => x + r.corrections.length, 0);
+    aiRunStatus(
+      '复检中断：' + llm.describeError(e) + (n ? `（已拿到 ${n} 处建议，可以查看）` : ''),
+      local.done,
+      pages.length,
+      true,
+    );
+  }
+}
+
+function openAiPreview() {
+  const list = [];
+  for (const r of aiRun ? aiRun.results : []) {
+    for (const c of r.corrections) list.push({ ...c, page: r.page });
+  }
+  aiPreview = list;
+  renderAiPreview();
+  $('#aiReviewDlg').classList.remove('hidden');
+}
+
+function closeAiReviewDlg() {
+  const d = $('#aiReviewDlg');
+  if (d) d.classList.add('hidden');
+}
+
+function previewText(b) {
+  if (!b) return '';
+  if (b.type === 'code') return b.code || b.en || b.zh || '';
+  if (b.type === 'formula' && b.latex) return b.latex;
+  return [b.zh, b.en].filter(Boolean).join('\n') || (b.caption && (b.caption.zh || b.caption.en)) || '';
+}
+
+function applyAiCorrection(b, c) {
+  if (!b || !c) return;
+  if (c.type) b.type = c.type;
+  if (c.level !== undefined) b.level = c.level;
+  if (c.en !== undefined) b.en = c.en;
+  if (c.zh !== undefined) b.zh = c.zh;
+  if (c.lang) b.lang = c.lang;
+  if (c.code) {
+    b.code = c.code.replace(/\n+$/, '');
+    b.type = 'code';
+  } else if (c.type === 'code' && !b.code) {
+    // 模型只给了 type=code 没给代码：退回到这一块现有的文字
+    b.code = String(b.code || b.en || b.zh || '').trim();
+  }
+  if (c.latex) {
+    b.latex = c.latex;
+    b.type = 'formula';
+  }
+  if (c.captionEn !== undefined || c.captionZh !== undefined) {
+    const cap = b.caption || {};
+    b.caption = {
+      en: c.captionEn !== undefined ? c.captionEn : cap.en || '',
+      zh: c.captionZh !== undefined ? c.captionZh : cap.zh || '',
+    };
+    if (!b.caption.en && !b.caption.zh) b.caption = null;
+  }
+}
+
+function afterText(b, c) {
+  if (c.drop) return '';
+  const x = { ...b, caption: b.caption ? { ...b.caption } : null };
+  applyAiCorrection(x, c);
+  return previewText(x);
+}
+
+function correctionTitle(c, b) {
+  const bits = [`第 ${c.page} 页`, `块 ${c.id}`, b.type || 'p'];
+  if (c.type && c.type !== b.type) bits.push('→ ' + c.type);
+  if (c.drop) bits.push('删除');
+  return bits.join(' · ');
+}
+
+function renderAiPreview() {
+  const box = $('#aiReviewList');
+  box.innerHTML = '';
+  const note = $('#aiReviewNote');
+  note.classList.remove('err');
+  note.textContent = `共 ${aiPreview ? aiPreview.length : 0} 处建议。默认全选，取消勾选就不改那一块；应用后立即写进这本书，并调整批注的位置。`;
+  (aiPreview || []).forEach((c, i) => {
+    const b = S.blocks[c.id];
+    if (!b) return;
+    const card = document.createElement('label');
+    card.className = 'ai-item';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = true;
+    cb.dataset.ci = i;
+    cb.addEventListener('change', updateAiPreviewCount);
+    const main = document.createElement('div');
+    main.className = 'ai-main';
+    const head = document.createElement('div');
+    head.className = 'ai-head';
+    head.textContent = correctionTitle(c, b);
+    const before = document.createElement('div');
+    before.className = 'ai-before';
+    const bt = previewText(b).replace(/\s+/g, ' ').trim();
+    before.textContent = bt ? '原：' + bt.slice(0, 180) : '原：（空）';
+    main.append(head, before);
+    if (c.drop) {
+      const del = document.createElement('div');
+      del.className = 'ai-after ai-drop';
+      del.textContent = '删掉这个块（通常是页眉、页脚、页码或水印）';
+      main.appendChild(del);
+      const n = S.notes.filter((x) => Number(x.block) === c.id).length;
+      if (n) {
+        const warn = document.createElement('div');
+        warn.className = 'ai-warn';
+        warn.textContent = `这块上有 ${n} 条批注，应用后会一起删掉`;
+        main.appendChild(warn);
+      }
+    } else {
+      const after = document.createElement('div');
+      after.className = 'ai-after';
+      const at = afterText(b, c).replace(/\s+/g, ' ').trim();
+      after.textContent = '改：' + (at ? at.slice(0, 180) : '（空）');
+      main.appendChild(after);
+    }
+    if (c.reason) {
+      const why = document.createElement('div');
+      why.className = 'ai-why';
+      why.textContent = c.reason;
+      main.appendChild(why);
+    }
+    card.append(cb, main);
+    box.appendChild(card);
+  });
+  updateAiPreviewCount();
+}
+
+function updateAiPreviewCount() {
+  const boxes = [...document.querySelectorAll('#aiReviewList input[type=checkbox]')];
+  const n = boxes.filter((b) => b.checked).length;
+  const apply = document.querySelector('#aiReviewDlg [data-act="apply"]');
+  if (apply) apply.textContent = n ? `应用选中（${n}）` : '应用选中';
+  const toggle = document.querySelector('#aiReviewDlg [data-act="toggle"]');
+  if (toggle) toggle.textContent = boxes.length && n === boxes.length ? '全不选' : '全选';
+}
+
+function toggleAiPreview() {
+  const boxes = [...document.querySelectorAll('#aiReviewList input[type=checkbox]')];
+  const all = boxes.length > 0 && boxes.every((b) => b.checked);
+  boxes.forEach((b) => {
+    b.checked = !all;
+  });
+  updateAiPreviewCount();
+}
+
+async function applyAiPreview() {
+  if (!S.meta || !aiPreview) return;
+  const boxes = [...document.querySelectorAll('#aiReviewList input[type=checkbox]')];
+  const chosen = boxes.filter((b) => b.checked).map((b) => aiPreview[Number(b.dataset.ci)]).filter(Boolean);
+  if (!chosen.length) {
+    const note = $('#aiReviewNote');
+    note.textContent = '还没有选中任何修改。';
+    note.classList.add('err');
+    return;
+  }
+  const oldBlocks = S.blocks;
+  const fromIdx = currentIndex();
+  const dropped = new Set();
+  for (const c of chosen) {
+    const b = oldBlocks[c.id];
+    if (!b) continue;
+    if (c.drop) dropped.add(c.id);
+    else applyAiCorrection(b, c);
+  }
+  // 旧块序号 → 新块序号：删块后批注和阅读进度都要跟着挪
+  const map = new Map();
+  let ni = 0;
+  for (let i = 0; i < oldBlocks.length; i++) if (!dropped.has(i)) map.set(i, ni++);
+  let target = map.has(fromIdx) ? map.get(fromIdx) : 0;
+  if (!map.has(fromIdx)) {
+    for (let i = fromIdx + 1; i < oldBlocks.length; i++) {
+      if (map.has(i)) {
+        target = map.get(i);
+        break;
+      }
+    }
+  }
+  const removedObjs = new Set();
+  for (const i of dropped) removedObjs.add(oldBlocks[i]);
+  S.blocks = oldBlocks.filter((b, i) => !dropped.has(i));
+  for (const ch of S.chapters) ch.blocks = ch.blocks.filter((b) => !removedObjs.has(b));
+
+  let noteDropped = 0;
+  const jobs = [];
+  const kept = [];
+  for (const n of S.notes) {
+    const old = Number(n.block) || 0;
+    if (dropped.has(old)) {
+      noteDropped++;
+      jobs.push(db.deleteNote(n.id));
+      continue;
+    }
+    let shift = 0;
+    for (const d of dropped) if (d < old) shift++;
+    if (shift) {
+      n.block = old - shift;
+      jobs.push(db.putNote(n));
+    }
+    kept.push(n);
+  }
+  await Promise.all(jobs).catch((e) => console.warn('批注位置更新失败：', e && e.message));
+  S.notes = kept;
+  noteIndex();
+
+  S.meta.blockCount = S.blocks.length;
+  S.meta.progress = { index: target, pct: (S.meta.progress && S.meta.progress.pct) || 0 };
+  S.meta.aiReview = {
+    at: Date.now(),
+    applied: chosen.filter((c) => !c.drop).length,
+    dropped: dropped.size,
+    pages: aiRun ? aiRun.pages.length : 0,
+    provider: (S.settings.llm && S.settings.llm.provider) || '',
+    model: (S.settings.llm && S.settings.llm.model) || '',
+  };
+  try {
+    await db.putContent(S.meta.id, S.book);
+    await db.putBook(Object.assign({}, S.meta, { lastRead: Date.now() }));
+  } catch (e) {
+    console.warn('AI 修改保存失败：', e && e.message);
+    toast('修改已经显示，但没能写进本地库：' + (e && e.message ? e.message : e), 4000);
+  }
+  aiPreview = null;
+  aiRun = null;
+  closeAiReviewDlg();
+  S.offsets = null;
+  PG.blockPage = null;
+  renderReader();
+  applyPaging();
+  requestAnimationFrame(() => {
+    scrollToBlock(target, false);
+    updateProgress();
+    loadNear();
+  });
+  const extra = [];
+  if (dropped.size) extra.push(`删掉 ${dropped.size} 块`);
+  if (noteDropped) extra.push(`${noteDropped} 条批注随块删除`);
+  toast(`已应用 ${chosen.length} 处修改${extra.length ? '（' + extra.join('，') + '）' : ''}`, 3200);
+}
+
 // ------------------------------------------------------------------ 面板
 function closePanels() {
   $('#toc').classList.add('hidden');
@@ -2007,20 +2628,17 @@ function initViewer() {
 
 // ------------------------------------------------------------------ 事件
 function initEvents() {
-  $('#btnImport').onclick = () => {
-    if (Android) Android.pickPdf();
-    else {
-      const inp = document.createElement('input');
-      inp.type = 'file';
-      inp.accept = 'application/pdf';
-      inp.onchange = async () => {
-        const f = inp.files[0];
-        if (!f) return;
-        importPdf({ bytes: new Uint8Array(await f.arrayBuffer()), name: f.name });
-      };
-      inp.click();
-    }
-  };
+  $('#btnImport').onclick = openImportDlg;
+  const importDlg = $('#importDlg');
+  if (importDlg) {
+    importDlg.addEventListener('click', (e) => {
+      if (e.target === importDlg) return closeImportDlg();
+      const opt = e.target.closest && e.target.closest('[data-kind]');
+      if (opt) return chooseImportKind(opt.dataset.kind);
+      const act = e.target.closest && e.target.closest('[data-act="cancel"]');
+      if (act) closeImportDlg();
+    });
+  }
 
   document.addEventListener('click', (e) => {
     const x = e.target.closest && e.target.closest('[data-close]');
@@ -2049,6 +2667,37 @@ function initEvents() {
   $('#btnSync').onclick = syncAll;
   $('#btnSyncNotes').onclick = syncBook;
   $('#btnDrive').onclick = () => openDriveDlg();
+  $('#btnAiReview').onclick = openAiDlg;
+
+  const aiDlg = $('#aiDlg');
+  aiDlg.addEventListener('click', (e) => {
+    if (e.target === aiDlg) return closeAiDlg();
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.act === 'cancel') closeAiDlg();
+    else if (b.dataset.act === 'save') saveAiSettings(true);
+    else if (b.dataset.act === 'run') runAiReview();
+  });
+  $('#aiProvider').addEventListener('change', aiProviderChanged);
+
+  $('#aiRunDlg').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.act === 'cancel') cancelAiRun();
+    else if (b.dataset.act === 'close') {
+      closeAiRunDlg();
+      if (aiRun && aiRun.results.some((r) => r.corrections.length)) openAiPreview();
+    }
+  });
+
+  $('#aiReviewDlg').addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) return;
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.act === 'toggle') toggleAiPreview();
+    else if (b.dataset.act === 'cancel') closeAiReviewDlg();
+    else if (b.dataset.act === 'apply') applyAiPreview();
+  });
 
   const seg = (id, fn) => {
     document.getElementById(id).addEventListener('click', (e) => {
@@ -2154,6 +2803,10 @@ function initEvents() {
   // 电脑上：方向键 / 空格 / PageUp / PageDown / Home / End 翻页
   window.addEventListener('keydown', (e) => {
     // 这些弹层书架上也能开，得排在下面两个早退之前（阅读器藏着 / 焦点在输入框里）
+    if (e.key === 'Escape' && !$('#importDlg').classList.contains('hidden')) return closeImportDlg();
+    if (e.key === 'Escape' && !$('#aiDlg').classList.contains('hidden')) return closeAiDlg();
+    if (e.key === 'Escape' && !$('#aiReviewDlg').classList.contains('hidden')) return closeAiReviewDlg();
+    if (e.key === 'Escape' && !$('#aiRunDlg').classList.contains('hidden')) return cancelAiRun();
     if (e.key === 'Escape' && !$('#driveCodeDlg').classList.contains('hidden')) return closeDriveCodeDlg();
     if (e.key === 'Escape' && !$('#driveDlg').classList.contains('hidden')) return closeDriveDlg();
     if (e.key === 'Escape' && !$('#syncDlg').classList.contains('hidden')) return closeSyncDlg();
@@ -2330,6 +2983,16 @@ function initEvents() {
 
 async function backToShelf() {
   closePanels();
+  closeAiDlg();
+  closeAiRunDlg();
+  closeAiReviewDlg();
+  if (aiCtl) {
+    aiCtl.abort(new Error('cancelled'));
+    aiCtl = null;
+  }
+  aiRun = null;
+  aiPreview = null;
+  pendingAiSource = '';
   $('#reader').classList.add('hidden');
   $('#shelf').classList.remove('hidden');
   if (Android) Android.setInReader(false);
@@ -2353,6 +3016,22 @@ async function backToShelf() {
 
 // 给安卓壳用：返回键
 window.appBack = function () {
+  if (!$('#importDlg').classList.contains('hidden')) {
+    closeImportDlg();
+    return true;
+  }
+  if (!$('#aiDlg').classList.contains('hidden')) {
+    closeAiDlg();
+    return true;
+  }
+  if (!$('#aiReviewDlg').classList.contains('hidden')) {
+    closeAiReviewDlg();
+    return true;
+  }
+  if (!$('#aiRunDlg').classList.contains('hidden')) {
+    cancelAiRun();
+    return true;
+  }
   if (!$('#driveCodeDlg').classList.contains('hidden')) {
     closeDriveCodeDlg();
     return true;
@@ -2395,7 +3074,9 @@ window.appBack = function () {
 
 // 安卓选完文件回调
 window.onPdfPicked = function (name) {
-  importPdf({ url: '__pdf__?t=' + Date.now(), name: name || 'book.pdf' });
+  const kind = pendingImportKind;
+  pendingImportKind = 'auto';
+  importPdf({ url: '__pdf__?t=' + Date.now(), name: name || 'book.pdf', kind });
 };
 window.onPdfPickFailed = function () {
   toast('没有选中文件');
@@ -2405,14 +3086,23 @@ window.onPdfPickFailed = function () {
 window.onSourcePicked = async function (bookId, name) {
   try {
     const bytes = new Uint8Array(await (await fetch('__pdf__?t=' + Date.now())).arrayBuffer());
-    await attachSource(bookId, bytes, name || '');
+    const ok = await attachSource(bookId, bytes, name || '');
+    if (ok && pendingAiSource === bookId) {
+      pendingAiSource = '';
+      if (S.meta && S.meta.id === bookId) {
+        toast('已保存原 PDF，开始复检');
+        runAiReview();
+      }
+    }
   } catch (e) {
     pendingUploadId = null;
+    pendingAiSource = '';
     toast('读取选中的 PDF 失败：' + (e && e.message ? e.message : e), 4000);
   }
 };
 window.onSourcePickFailed = function () {
   pendingUploadId = null;
+  pendingAiSource = '';
   toast('没有选中文件');
 };
 
@@ -2456,6 +3146,11 @@ window.__readin = {
   applyNotesFile,
   openBook,
   backToShelf,
+  renderReader,
+  openImportDlg,
+  closeImportDlg,
+  chooseImportKind,
+  getImportKind: () => pendingImportKind,
   nio,
   gs,
   sync,
@@ -2486,6 +3181,16 @@ window.__readin = {
   attachSource,
   sha256Hex,
   renderShelf,
+  // 多模态 AI 复检
+  llm,
+  openAiDlg,
+  closeAiDlg,
+  runAiReview,
+  cancelAiRun,
+  applyAiPreview,
+  aiScopeInfo,
+  getAiRun: () => aiRun,
+  getAiPreview: () => aiPreview,
 };
 
 // ------------------------------------------------------------------ 启动
@@ -2501,5 +3206,5 @@ window.__readin = {
   await renderShelf();
   // 测试用：?pdf=xxx 直接导入
   const q = new URLSearchParams(location.search);
-  if (q.get('pdf')) importPdf({ url: q.get('pdf'), name: q.get('name') || 'test.pdf' });
+  if (q.get('pdf')) importPdf({ url: q.get('pdf'), name: q.get('name') || 'test.pdf', kind: q.get('kind') || 'auto' });
 })();

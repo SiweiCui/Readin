@@ -22,6 +22,8 @@ const MIME = {
   '.bcmap': 'application/octet-stream',
   '.pfb': 'application/octet-stream',
   '.ttf': 'font/ttf',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
 };
 
 const server = http.createServer((req, res) => {
@@ -77,6 +79,7 @@ await page.addInitScript(() => {
   window.Android = {
     pickPdf() {
       window.__picked = true;
+      window.__pickedKind = window.__readin && window.__readin.getImportKind();
     },
     setInReader(v) {
       window.__inReader = v;
@@ -109,8 +112,10 @@ await page.goto(`http://127.0.0.1:${port}/index.html`);
 await page.waitForSelector('#shelf:not(.hidden)', { timeout: 30000 });
 await page.screenshot({ path: path.join(shotDir, 'a0-shelf-empty.png') });
 
-// 点「导入」→ 壳会弹文件选择器；这里直接当作选完了
+// 点「导入」→ 选类型 → 壳弹文件选择器；这里直接当作选完了
 await page.click('#btnImport');
+await page.waitForSelector('#importDlg:not(.hidden)');
+await page.click('#importDlg [data-kind="auto"]');
 await page.waitForTimeout(200);
 const picked = await page.evaluate(() => window.__picked === true);
 await page.evaluate((n) => window.onPdfPicked(n), path.basename(pdfPath));
