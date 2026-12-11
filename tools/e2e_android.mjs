@@ -92,6 +92,9 @@ await page.addInitScript(() => {
     pickNotes() {
       window.__pickedNotes = true;
     },
+    pickSource(bookId) {
+      window.__pickedSource = bookId;
+    },
     takeNotes() {
       const s = window.__notes;
       window.__notes = '';
@@ -275,6 +278,27 @@ if (noteInfo) {
   ok('桥里的内容取完即清', after.left === '');
   await page.screenshot({ path: path.join(shotDir, 'a5-imported.png') });
 }
+
+// ---------------------------------------------------------------- 云同步：老书没有原 PDF 时走壳的 pickSource
+const bookId = await page.evaluate(() => (window.__readin.S.meta ? window.__readin.S.meta.id : ''));
+await page.evaluate(() => window.__readin.backToShelf());
+await page.waitForSelector('#shelf:not(.hidden)');
+await page.waitForSelector('#bookList .book .book-cloud');
+const srcPick = await page.evaluate(async () => {
+  // 只把内存里的设置标成「已连接」：本机没有原 PDF，uploadLocalBook 会直接去调壳，
+  // 不会真的发网络请求
+  const d = window.__readin.S.settings.drive;
+  d.clientId = 'test-client.apps.googleusercontent.com';
+  d.clientSecret = 'test-secret';
+  d.refreshToken = 'rt-fake';
+  d.accessToken = 'at-fake';
+  d.expiresAt = Date.now() + 3600000;
+  document.querySelector('#bookList .book .book-cloud').click();
+  await new Promise((r) => setTimeout(r, 400));
+  return { picked: window.__pickedSource || '', toast: document.querySelector('#toast').textContent };
+});
+ok('老书补原 PDF 会调壳的 pickSource', srcPick.picked === bookId && !!bookId, JSON.stringify({ got: srcPick.picked, want: bookId }));
+ok('提示让用户去选原 PDF', srcPick.toast.includes('选一下这本书的原 PDF'), srcPick.toast);
 
 console.log('errors:', errors.length ? errors.slice(0, 12).join('\n') : 'none');
 await browser.close();

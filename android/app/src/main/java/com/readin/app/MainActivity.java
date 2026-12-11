@@ -41,6 +41,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK = 1001;
     private static final int REQ_SAVE = 1002;
     private static final int REQ_NOTES = 1003;
+    private static final int REQ_SOURCE = 1004;
     private static final int MAX_NOTES_BYTES = 4 * 1024 * 1024;
 
     private WebView web;
@@ -52,6 +53,8 @@ public class MainActivity extends Activity {
     private volatile String pendingSaveName;
     // 导入：选中的批注文件读进内存，等 JS 同步来取
     private volatile String pendingNotes;
+    // 补选原 PDF：记住是哪本书要的，选完把 /__pdf__ 指过去，由页面自己读
+    private volatile String sourceBookId;
     private boolean pageReady = false;
     private boolean inReader = false;
 
@@ -195,6 +198,34 @@ public class MainActivity extends Activity {
             act.runOnUiThread(act::pickNotesDoc);
         }
 
+        /** 补选老书的原 PDF（不重新导入）：选完以后页面从 /__pdf__ 读 */
+        @JavascriptInterface
+        public void pickSource(String bookId) {
+            if (bookId == null) return;
+            act.sourceBookId = bookId;
+            act.runOnUiThread(act::pickSourceDoc);
+        }
+
+        /** 用系统浏览器打开 Google 的授权页；WebView 里直接跳会把应用自己导航走 */
+        @JavascriptInterface
+        public void openUrl(String url) {
+            if (url == null) return;
+            final Uri u;
+            try {
+                u = Uri.parse(url);
+            } catch (Exception e) {
+                return;
+            }
+            if (!"https".equalsIgnoreCase(u.getScheme())) return;
+            act.runOnUiThread(() -> {
+                try {
+                    act.startActivity(new Intent(Intent.ACTION_VIEW, u));
+                } catch (Exception e) {
+                    Toast.makeText(act, "没有找到浏览器", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
         /** 导入批注：取走选中的文件内容，取完即清。同步取值，大内容不用塞进 evaluateJavascript */
         @JavascriptInterface
         public String takeNotes() {
@@ -286,6 +317,20 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void pickSourceDoc() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/pdf");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(i, REQ_SOURCE);
+        } catch (Exception e) {
+            sourceBookId = null;
+            Toast.makeText(this, "没有找到文件管理器", Toast.LENGTH_SHORT).show();
+            callJs("window.onSourcePickFailed && window.onSourcePickFailed()");
+        }
+    }
+
     private static String safeName(String n) {
         if (n == null || n.trim().isEmpty()) return "notes.json";
         return n.replaceAll("[\\\\/:*?\"<>|\\r\\n\\t]+", "_");
@@ -372,6 +417,24 @@ public class MainActivity extends Activity {
         return new String(out.toByteArray(), StandardCharsets.UTF_8);
     }
 
+    /** 补选原 PDF 的结果：不导入，只把 /__pdf__ 指向它并告诉页面是哪本书 */
+    private void sourceResult(int resultCode, Intent data) {
+        String bookId = sourceBookId;
+        sourceBookId = null;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null || bookId == null) {
+            callJs("window.onSourcePickFailed && window.onSourcePickFailed()");
+            return;
+        }
+        pdfUri = data.getData();
+        try {
+            getContentResolver().takePersistableUriPermission(pdfUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (Exception e) {
+            Log.w(TAG, "persist source permission failed", e);
+        }
+        pdfName = displayName(pdfUri);
+        callJs("window.onSourcePicked && window.onSourcePicked(" + jsString(bookId) + "," + jsString(pdfName) + ")");
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
@@ -381,6 +444,10 @@ public class MainActivity extends Activity {
         }
         if (requestCode == REQ_NOTES) {
             notesResult(resultCode, data);
+            return;
+        }
+        if (requestCode == REQ_SOURCE) {
+            sourceResult(resultCode, data);
             return;
         }
         if (requestCode != REQ_PICK) return;

@@ -1,4 +1,5 @@
-// 老用户升级检查：先造一个 v1 的库（没有 notes 表），再让 App 打开它，确认书还在、notes 表补上了。
+// 老用户升级检查：先造一个 v1 的库（没有 notes / files 表），再让 App 打开它，
+// 确认书还在、notes 和 files 表都补上了。
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -60,8 +61,14 @@ const after = await page.evaluate(async () => {
   return { version: db.version, stores, books: books.map((b) => b.title), hasNotesIdx, shelf: document.querySelector('#bookList').textContent.trim().slice(0, 40) };
 });
 console.log('升级后:', JSON.stringify(after));
-const ok = after.stores.includes('notes') && after.hasNotesIdx && after.books.includes('老书') && after.shelf.includes('老书');
-console.log(ok ? 'OK   v1 → v2 升级没丢书，notes 表补上了' : 'FAIL 升级有问题');
+const ok =
+  after.version >= 3 &&
+  after.stores.includes('notes') &&
+  after.stores.includes('files') &&
+  after.hasNotesIdx &&
+  after.books.includes('老书') &&
+  after.shelf.includes('老书');
+console.log(ok ? 'OK   v1 → v3 升级没丢书，notes / files 表补上了' : 'FAIL 升级有问题');
 
 // 老书上能正常加高亮
 await page.click('#bookList .book');

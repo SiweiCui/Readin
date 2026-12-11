@@ -1,10 +1,13 @@
 // Readin —— 把 pdf2zh 的双语对照 PDF 变成手机上的电子书
-import { convertPdf, CFG } from './convert.js';
+import { convertPdf, CFG, PARSER_VERSION } from './convert.js';
 import { openPdf, closePdf, renderCrop, renderPage, pdfjsLib } from './pdfview.js';
 import * as db from './db.js';
 import * as nio from './notesio.js';
 import * as gs from './gitsync.js';
 import * as sync from './sync.js';
+import * as drive from './drive.js';
+import * as driveauth from './driveauth.js';
+import { sha256Hex, formatBytes } from './hash.js';
 
 const $ = (s) => document.querySelector(s);
 const Android = window.Android || null;
@@ -37,11 +40,27 @@ const DEF = {
   paging: 'scroll',
   comments: true,
   sync: { owner: '', repo: '', branch: '', prefix: 'readin-notes', apiBase: 'https://api.github.com', token: '' },
+  drive: {
+    clientId: '',
+    clientSecret: '',
+    oauthBase: 'https://oauth2.googleapis.com',
+    apiBase: 'https://www.googleapis.com',
+    refreshToken: '',
+    accessToken: '',
+    expiresAt: 0,
+    email: '',
+    folderId: '',
+  },
 };
 
 function loadSettings() {
   try {
-    return { ...DEF, ...JSON.parse(localStorage.getItem('readin.settings') || '{}') };
+    const saved = JSON.parse(localStorage.getItem('readin.settings') || '{}');
+    const out = { ...DEF, ...saved };
+    // 嵌套对象要单独合：老版本存下来的 sync 没有新字段，直接展开会把默认值整个盖掉
+    out.sync = { ...DEF.sync, ...(saved.sync || {}) };
+    out.drive = { ...DEF.drive, ...(saved.drive || {}) };
+    return out;
   } catch (e) {
     return { ...DEF };
   }
@@ -125,6 +144,14 @@ async function renderShelf() {
     if (st.formulas) parts.push(`${st.formulas} 公式`);
     parts.push(`已读 ${pct}%`);
     meta.querySelector('.book-sub').textContent = parts.join(' · ');
+    const cloud = document.createElement('button');
+    cloud.className = 'book-cloud' + (b.drive && b.drive.fileId ? ' on' : b.hasSource ? '' : ' off');
+    cloud.textContent = '☁';
+    cloud.title = b.drive && b.drive.fileId ? '已上传到 Google Drive' : b.hasSource ? '上传到 Google Drive' : '需要原始 PDF 才能上传';
+    cloud.onclick = (ev) => {
+      ev.stopPropagation();
+      onCloudBook(b);
+    };
     const del = document.createElement('button');
     del.className = 'book-del';
     del.textContent = '✕';
@@ -134,7 +161,7 @@ async function renderShelf() {
       await db.deleteBook(b.id);
       renderShelf();
     };
-    el.append(cover, meta, del);
+    el.append(cover, meta, cloud, del);
     el.onclick = () => openBook(b.id);
     list.appendChild(el);
   }
@@ -171,7 +198,26 @@ async function importPdf(source) {
   let doc = null;
   try {
     setProgress(0, 1, 'text');
-    const data = source.bytes || new Uint8Array(await (await fetch(source.url)).arrayBuffer());
+    const raw = source.bytes || new Uint8Array(await (await fetch(source.url)).arrayBuffer());
+    const data = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+    // 原 PDF 的 sha256 就是云端认书的键：同名不同文件、同文件改了名都靠它区分
+    let sourceHash = '';
+    try {
+      sourceHash = (source.drive && source.drive.hash) || (await sha256Hex(data));
+    } catch (e) {
+      console.warn('计算文件指纹失败，这本书暂时不能云同步：', e && e.message);
+    }
+    const sourceSize = data.length;
+    // pdf.js 可能把 data 的 buffer 转移给 worker：openPdf 之后 data 会变成空数组，
+    // 再 new Blob([data]) 就只剩 0 字节了。要存的原文件必须在 openPdf 之前就交给 Blob。
+    let sourceBlob = null;
+    if (sourceHash && (source.drive || driveConnected())) {
+      try {
+        sourceBlob = new Blob([data], { type: 'application/pdf' });
+      } catch (e) {
+        console.warn('原 PDF 没能暂存成 Blob，这本书暂时不能云同步：', e && e.message);
+      }
+    }
     doc = await openPdf(data);
     const book = await convertPdf(doc, {
       OPS: pdfjsLib.OPS,
@@ -229,9 +275,23 @@ async function importPdf(source) {
           })
           .sort((a, b) => (b.size || 0) - (a.size || 0))
       : [];
-    await db.putBook({
+    const title = (cand[0] && (cand[0].en || cand[0].zh)) || book.title || source.name || '未命名';
+
+    // 只有连了 Google Drive 才留原 PDF：不留的话本机只存解析结果，省一大半空间。
+    // 从云端下载回来的书一定要留，否则下次想再上传/重解析就没源文件了。
+    let hasSource = false;
+    if (sourceBlob) {
+      try {
+        await db.putFile(id, sourceBlob, { name: source.name || title + '.pdf' });
+        hasSource = true;
+      } catch (e) {
+        console.warn('原 PDF 没能存进本地库（可能空间不够），这本书暂时不能云同步：', e && e.message);
+      }
+    }
+
+    const meta = {
       id,
-      title: (cand[0] && (cand[0].en || cand[0].zh)) || book.title || source.name || '未命名',
+      title,
       addedAt: Date.now(),
       lastRead: Date.now(),
       coverKey,
@@ -239,6 +299,10 @@ async function importPdf(source) {
       fingerprint,
       mono: !!book.mono,
       lang: book.lang || null,
+      parserVersion: PARSER_VERSION,
+      sourceHash,
+      sourceSize,
+      hasSource,
       stats: {
         pages: book.stats.pages,
         figs: book.stats.figs,
@@ -246,7 +310,16 @@ async function importPdf(source) {
         formulas: book.stats.formulas || 0,
       },
       progress: { index: 0, pct: 0 },
-    });
+    };
+    if (source.drive && source.drive.fileId) {
+      meta.drive = {
+        fileId: source.drive.fileId,
+        hash: source.drive.hash || sourceHash,
+        name: source.drive.name || '',
+        uploadedAt: Date.now(),
+      };
+    }
+    await db.putBook(meta);
     await closePdf(doc);
     doc = null;
     hideLoading();
@@ -1078,6 +1151,507 @@ function saveSyncDlg(andSync) {
   toast('同步配置已保存');
 }
 
+// ------------------------------------------------------------------ Google Drive 书库
+// 书的原 PDF 存在用户自己的 Drive 里，批注仍然走 GitHub（两条路互不影响）。
+// 认证用 device flow，见 driveauth.js 顶部；这里只管界面和本地库的衔接。
+let driveBusy = false;
+let driveAuthCtrl = null;
+let driveAuthGen = 0;
+let driveCodeUrl = '';
+let driveCodeText = '';
+let driveListSeq = 0;
+let remoteBooks = [];
+let pendingUploadId = null;
+
+function driveCfg() {
+  const d = (S.settings && S.settings.drive) || {};
+  const clientId = String(d.clientId || '').trim();
+  if (!clientId) return null;
+  return {
+    clientId,
+    clientSecret: String(d.clientSecret || '').trim(),
+    oauthBase: String(d.oauthBase || '').trim() || 'https://oauth2.googleapis.com',
+    apiBase: String(d.apiBase || '').trim() || 'https://www.googleapis.com',
+    refreshToken: String(d.refreshToken || ''),
+    accessToken: String(d.accessToken || ''),
+    expiresAt: Number(d.expiresAt) || 0,
+    email: String(d.email || ''),
+    folderId: String(d.folderId || ''),
+  };
+}
+
+function driveConnected() {
+  const c = driveCfg();
+  return !!(c && c.refreshToken);
+}
+
+function driveCtx() {
+  const cfg = driveCfg();
+  if (!cfg) return null;
+  return {
+    cfg,
+    save: (patch) => {
+      if (!S.settings.drive) S.settings.drive = { ...DEF.drive };
+      Object.assign(S.settings.drive, patch);
+      saveSettings();
+    },
+  };
+}
+
+function driveNote(msg, isErr) {
+  const el = $('#driveNote');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.classList.toggle('err', !!isErr);
+}
+
+function updateDriveDlg() {
+  const connected = driveConnected();
+  const email = (S.settings.drive && S.settings.drive.email) || '';
+  $('#driveStatus').textContent = connected ? `已连接${email ? ' · ' + email : ''}` : '还没有连接';
+  $('#driveStatus').classList.toggle('ok', connected);
+  $('#driveConnected').classList.toggle('hidden', !connected);
+  $('#driveDisconnected').classList.toggle('hidden', connected);
+  $('#driveConnect').textContent = connected ? '重新授权' : '连接 Google Drive';
+  if (!connected) {
+    remoteBooks = [];
+    $('#driveList').innerHTML = '';
+  }
+}
+
+// 只用于「重新打开弹层、马上要显示错误」的场景：刷新会把刚写的错误提示冲掉
+function openDriveDlg({ refresh = true } = {}) {
+  const d = (S.settings && S.settings.drive) || {};
+  $('#driveClientId').value = d.clientId || '';
+  $('#driveClientSecret').value = d.clientSecret || '';
+  driveNote('');
+  $('#driveDlg').classList.remove('hidden');
+  updateDriveDlg();
+  if (refresh && driveConnected()) refreshRemoteList();
+}
+
+function closeDriveDlg() {
+  $('#driveDlg').classList.add('hidden');
+  pendingUploadId = null;
+}
+
+function readDriveDlg() {
+  const clientId = $('#driveClientId').value.trim();
+  const clientSecret = $('#driveClientSecret').value.trim();
+  if (!clientId) return { error: '还没有填 Client ID。先去 Google Cloud Console 建一个 OAuth 客户端' };
+  if (!clientSecret) return { error: '还没有填 Client secret' };
+  if (!S.settings.drive) S.settings.drive = { ...DEF.drive };
+  S.settings.drive.clientId = clientId;
+  S.settings.drive.clientSecret = clientSecret;
+  saveSettings();
+  return { cfg: driveCfg() };
+}
+
+function setDriveProgress(done, total) {
+  if (!total) return;
+  const pct = Math.min(100, Math.round((done / total) * 100));
+  $('#loadingBar').style.width = pct + '%';
+  $('#loadingText').textContent = `${formatBytes(done)} / ${formatBytes(total)}`;
+}
+
+function showDriveCode(dev) {
+  driveCodeUrl = dev.verificationUrl || 'https://www.google.com/device';
+  driveCodeText = dev.userCode || '';
+  $('#driveUserCode').textContent = driveCodeText || '（没有拿到代码）';
+  const a = $('#driveVerifyUrl');
+  a.textContent = driveCodeUrl;
+  a.href = driveCodeUrl;
+  const st = $('#driveCodeStatus');
+  st.textContent = '打开下面的地址，输入代码并同意授权。这个窗口会自动关闭。';
+  st.classList.remove('err');
+  $('#driveCodeDlg').classList.remove('hidden');
+}
+
+function closeDriveCodeDlg(abort = true) {
+  $('#driveCodeDlg').classList.add('hidden');
+  if (abort) {
+    driveAuthGen++; // 让还在跑的那次轮询闭嘴
+    if (driveAuthCtrl) {
+      driveAuthCtrl.abort();
+      driveAuthCtrl = null;
+    }
+  }
+}
+
+async function connectDrive() {
+  if (driveBusy) return;
+  const r = readDriveDlg();
+  if (r.error) return driveNote(r.error, true);
+  const ctx = driveCtx();
+  driveBusy = true;
+  driveNote('正在向 Google 申请授权代码…');
+  try {
+    const dev = await driveauth.requestDeviceCode(ctx.cfg);
+    showDriveCode(dev);
+    driveAuthGen++;
+    const gen = driveAuthGen;
+    driveAuthCtrl = new AbortController();
+    const tok = await driveauth.pollDeviceToken(ctx.cfg, dev, {
+      signal: driveAuthCtrl.signal,
+      onStatus: (s) => {
+        if (gen !== driveAuthGen) return;
+        $('#driveCodeStatus').textContent = s === 'slow' ? 'Google 让我们慢一点，继续等…' : '等待你在浏览器里确认…';
+      },
+    });
+    if (gen !== driveAuthGen) return;
+    const old = (S.settings.drive && S.settings.drive.refreshToken) || '';
+    S.settings.drive = {
+      ...(S.settings.drive || DEF.drive),
+      refreshToken: tok.refreshToken || old,
+      accessToken: tok.accessToken,
+      expiresAt: tok.expiresAt,
+      email: driveauth.emailFromIdToken(tok.idToken) || (S.settings.drive && S.settings.drive.email) || '',
+      folderId: '', // 重新授权后账号可能换了，缓存的文件夹 id 不能再信
+      connectedAt: Date.now(),
+    };
+    saveSettings();
+    closeDriveCodeDlg(false);
+    updateDriveDlg();
+    driveBusy = false; // 下面可能马上要接着上传，别让上传被这个锁挡住
+    const pending = pendingUploadId;
+    pendingUploadId = null;
+    toast('已连接 Google Drive');
+    await refreshRemoteList();
+    if (pending) uploadLocalBookById(pending);
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    const msg = drive.describeError(e);
+    driveNote(msg, true);
+    if (!$('#driveCodeDlg').classList.contains('hidden')) {
+      $('#driveCodeStatus').textContent = msg;
+      $('#driveCodeStatus').classList.add('err');
+    }
+  } finally {
+    driveBusy = false;
+    driveAuthCtrl = null;
+  }
+}
+
+function disconnectDrive() {
+  if (!confirm('断开 Google Drive？云端文件不会删，重新连接后还能看到。')) return;
+  if (S.settings.drive) {
+    Object.assign(S.settings.drive, { refreshToken: '', accessToken: '', expiresAt: 0, email: '', folderId: '', connectedAt: 0 });
+  }
+  saveSettings();
+  remoteBooks = [];
+  updateDriveDlg();
+  $('#driveList').innerHTML = '';
+  driveNote('已断开。本机的书和批注都不受影响');
+}
+
+async function copyDeviceCode() {
+  const text = [driveCodeText, driveCodeUrl].filter(Boolean).join('\n');
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('已复制');
+  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      toast('已复制');
+    } catch (e2) {
+      toast('复制失败，手动记一下代码');
+    }
+    ta.remove();
+  }
+}
+
+function openDriveExternal() {
+  if (!driveCodeUrl) return;
+  if (Android && Android.openUrl) return Android.openUrl(driveCodeUrl);
+  window.open(driveCodeUrl, '_blank', 'noopener');
+}
+
+async function refreshRemoteList() {
+  const ctx = driveCtx();
+  if (!ctx || !driveConnected()) return;
+  const seq = ++driveListSeq;
+  $('#driveList').innerHTML = '<div class="cloud-empty">正在读取云书架…</div>';
+  try {
+    const list = await drive.listBooks(ctx);
+    if (seq !== driveListSeq) return;
+    remoteBooks = list;
+    await renderRemoteList();
+    if (seq !== driveListSeq) return;
+    driveNote(list.length ? `云端 ${list.length} 本` : '云端还没有书');
+  } catch (e) {
+    if (seq !== driveListSeq) return;
+    remoteBooks = [];
+    $('#driveList').innerHTML = '';
+    driveNote(drive.describeError(e), true);
+  }
+}
+
+async function renderRemoteList() {
+  const local = await db.listBooks();
+  const byHash = new Map();
+  for (const b of local) {
+    if (b.sourceHash) byHash.set(b.sourceHash, b);
+    if (b.drive && b.drive.fileId) byHash.set('id:' + b.drive.fileId, b);
+  }
+  const box = $('#driveList');
+  box.innerHTML = '';
+  if (!remoteBooks.length) {
+    const empty = document.createElement('div');
+    empty.className = 'cloud-empty';
+    empty.textContent = '云端还没有书。点书架上的 ☁ 上传。';
+    box.appendChild(empty);
+    return;
+  }
+  for (const r of remoteBooks) {
+    const row = document.createElement('div');
+    row.className = 'cloud-item';
+    const main = document.createElement('div');
+    main.className = 'cloud-main';
+    const name = document.createElement('div');
+    name.className = 'cloud-name';
+    name.textContent = r.title || r.name || '未命名';
+    const sub = document.createElement('div');
+    sub.className = 'cloud-sub';
+    const when = r.modifiedAt ? new Date(r.modifiedAt).toLocaleDateString() : '';
+    sub.textContent = [formatBytes(r.size), when, r.pages ? `${r.pages} 页` : ''].filter(Boolean).join(' · ');
+    main.append(name, sub);
+    const hit = byHash.get(r.hash) || byHash.get('id:' + r.fileId);
+    const act = document.createElement('button');
+    act.className = 'txt-btn';
+    if (hit) {
+      act.textContent = '已在书架';
+      act.disabled = true;
+    } else {
+      act.textContent = '下载';
+      act.dataset.download = r.fileId;
+    }
+    const del = document.createElement('button');
+    del.className = 'txt-btn danger';
+    del.textContent = '删除';
+    del.dataset.del = r.fileId;
+    row.append(main, act, del);
+    box.appendChild(row);
+  }
+}
+
+function remoteByFileId(id) {
+  return remoteBooks.find((r) => r.fileId === id) || null;
+}
+
+async function downloadRemote(item) {
+  if (!item || driveBusy) return;
+  const ctx = driveCtx();
+  if (!ctx || !driveConnected()) return driveNote('先连接 Google Drive', true);
+  driveBusy = true;
+  closeDriveDlg();
+  showLoading('正在从 Google Drive 下载…');
+  setDriveProgress(0, item.size);
+  try {
+    const got = await drive.downloadBook(ctx, item, setDriveProgress);
+    hideLoading();
+    await importPdf({ bytes: got.bytes, name: item.name || (item.title ? item.title + '.pdf' : 'book.pdf'), drive: item });
+  } catch (e) {
+    hideLoading();
+    toast('下载失败：' + drive.describeError(e), 4500);
+    openDriveDlg({ refresh: false });
+    driveNote(drive.describeError(e), true);
+  } finally {
+    driveBusy = false;
+  }
+}
+
+async function patchBookMeta(id, fields) {
+  if (S.meta && S.meta.id === id) {
+    Object.assign(S.meta, fields);
+    await db.putBook(S.meta).catch(() => {});
+    return S.meta;
+  }
+  const m = await db.getBook(id);
+  if (!m) return null;
+  Object.assign(m, fields);
+  await db.putBook(m).catch(() => {});
+  return m;
+}
+
+function onCloudBook(b) {
+  if (!driveConnected()) {
+    pendingUploadId = b.id;
+    openDriveDlg();
+    driveNote('先连接 Google Drive，连好之后会自动上传这本', false);
+    return;
+  }
+  uploadLocalBook(b);
+}
+
+/** 老书没留原 PDF：让用户补选一次，只存文件，不重新解析 */
+function pickSourceFor(b) {
+  pendingUploadId = b.id;
+  if (Android && Android.pickSource) {
+    toast('选一下这本书的原 PDF');
+    Android.pickSource(b.id);
+    return;
+  }
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = 'application/pdf';
+  inp.onchange = async () => {
+    const f = inp.files && inp.files[0];
+    if (!f) return;
+    await attachSource(b.id, new Uint8Array(await f.arrayBuffer()), f.name);
+  };
+  inp.click();
+}
+
+async function attachSource(bookId, bytes, name) {
+  try {
+    const b = await db.getBook(bookId);
+    if (!b) return;
+    const hash = await sha256Hex(bytes);
+    if (b.sourceHash && b.sourceHash !== hash && !confirm('选中的 PDF 和这本书原来的不是同一份，仍然用它来同步吗？')) {
+      pendingUploadId = null;
+      return;
+    }
+    showLoading('正在保存原 PDF…');
+    await db.putFile(bookId, new Blob([bytes], { type: 'application/pdf' }), { name: name || b.title + '.pdf' });
+    hideLoading();
+    const nb = await patchBookMeta(bookId, {
+      sourceHash: hash,
+      sourceSize: bytes.length,
+      hasSource: true,
+      parserVersion: b.parserVersion || PARSER_VERSION,
+    });
+    renderShelf();
+    const wantUpload = pendingUploadId === bookId;
+    pendingUploadId = null;
+    if (wantUpload) await uploadLocalBook(nb);
+    else toast('已保存原 PDF，现在可以上传了');
+  } catch (e) {
+    hideLoading();
+    pendingUploadId = null;
+    toast('保存原 PDF 失败：' + (e && e.message ? e.message : e), 4000);
+  }
+}
+
+async function uploadLocalBook(b, opts = {}) {
+  if (!b) return false;
+  if (!driveConnected()) {
+    if (!opts.bulk) {
+      pendingUploadId = b.id;
+      openDriveDlg();
+      driveNote('先连接 Google Drive', false);
+    }
+    return false;
+  }
+  let rec = null;
+  try {
+    rec = await db.getFile(b.id);
+  } catch (e) {
+    rec = null;
+  }
+  if (!rec) {
+    if (opts.bulk) return false;
+    pickSourceFor(b);
+    return false;
+  }
+  if (driveBusy && !opts.bulk) return false;
+  const ownBusy = !driveBusy;
+  if (ownBusy) driveBusy = true;
+  try {
+    const bytes = new Uint8Array(await rec.blob.arrayBuffer());
+    const hash = await sha256Hex(bytes);
+    showLoading('正在上传到 Google Drive…');
+    setDriveProgress(0, bytes.length);
+    const res = await drive.uploadBook(
+      driveCtx(),
+      {
+        bytes,
+        hash,
+        title: b.title,
+        kind: b.kind || 'auto',
+        pages: (b.stats && b.stats.pages) || 0,
+        stats: b.stats || {},
+        parserVersion: b.parserVersion || PARSER_VERSION,
+        addedAt: b.addedAt || Date.now(),
+      },
+      setDriveProgress,
+    );
+    hideLoading();
+    await patchBookMeta(b.id, {
+      sourceHash: hash,
+      sourceSize: bytes.length,
+      hasSource: true,
+      parserVersion: b.parserVersion || PARSER_VERSION,
+      drive: { fileId: res.fileId, hash, name: res.name || '', uploadedAt: Date.now() },
+    });
+    if (!opts.quiet) toast(res.existing ? `《${b.title}》已经在云端了` : `已上传《${b.title}》`, 3000);
+    renderShelf();
+    if (!opts.bulk && !$('#driveDlg').classList.contains('hidden')) refreshRemoteList();
+    return true;
+  } catch (e) {
+    hideLoading();
+    const msg = drive.describeError(e);
+    if (!opts.quiet) toast('上传失败：' + msg, 4500);
+    if (!$('#driveDlg').classList.contains('hidden')) driveNote(msg, true);
+    return false;
+  } finally {
+    if (ownBusy) driveBusy = false;
+  }
+}
+
+async function uploadLocalBookById(id) {
+  const b = await db.getBook(id);
+  if (b) uploadLocalBook(b);
+}
+
+async function uploadAllBooks() {
+  if (driveBusy) return;
+  const books = await db.listBooks();
+  const todo = books.filter((b) => b.hasSource);
+  const noSource = books.length - todo.length;
+  if (!todo.length) {
+    return driveNote(noSource ? '本机的书都没有保留原 PDF，重新导入后才能上传' : '书架上还没有书', true);
+  }
+  driveBusy = true;
+  let done = 0;
+  let failed = 0;
+  try {
+    for (const b of todo) {
+      if (await uploadLocalBook(b, { bulk: true, quiet: true })) done++;
+      else failed++;
+    }
+  } finally {
+    driveBusy = false;
+  }
+  await refreshRemoteList();
+  driveNote(`上传完成：${done} 本${failed ? `，${failed} 本失败` : ''}${noSource ? `；${noSource} 本没有原 PDF，跳过` : ''}`, failed > 0);
+}
+
+async function deleteRemote(item) {
+  if (!item) return;
+  if (!confirm(`从 Google Drive 删除《${item.title || item.name}》？本机的书不会跟着删。`)) return;
+  const ctx = driveCtx();
+  if (!ctx) return;
+  driveNote('正在删除…');
+  try {
+    await drive.deleteBook(ctx, item);
+    const books = await db.listBooks();
+    for (const b of books) {
+      if (b.drive && b.drive.fileId === item.fileId) await patchBookMeta(b.id, { drive: null });
+    }
+    await refreshRemoteList();
+    toast('已从云端删除');
+    renderShelf();
+  } catch (e) {
+    driveNote(drive.describeError(e), true);
+  }
+}
+
 // ---- 图片懒加载
 let io = null;
 function observeImages() {
@@ -1474,6 +2048,7 @@ function initEvents() {
   $('#btnImportNotes').onclick = importNotes;
   $('#btnSync').onclick = syncAll;
   $('#btnSyncNotes').onclick = syncBook;
+  $('#btnDrive').onclick = () => openDriveDlg();
 
   const seg = (id, fn) => {
     document.getElementById(id).addEventListener('click', (e) => {
@@ -1578,7 +2153,9 @@ function initEvents() {
 
   // 电脑上：方向键 / 空格 / PageUp / PageDown / Home / End 翻页
   window.addEventListener('keydown', (e) => {
-    // 同步弹层书架上也能开，得排在下面两个早退之前（阅读器藏着 / 焦点在输入框里）
+    // 这些弹层书架上也能开，得排在下面两个早退之前（阅读器藏着 / 焦点在输入框里）
+    if (e.key === 'Escape' && !$('#driveCodeDlg').classList.contains('hidden')) return closeDriveCodeDlg();
+    if (e.key === 'Escape' && !$('#driveDlg').classList.contains('hidden')) return closeDriveDlg();
     if (e.key === 'Escape' && !$('#syncDlg').classList.contains('hidden')) return closeSyncDlg();
     if ($('#reader').classList.contains('hidden')) return;
     if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
@@ -1707,6 +2284,47 @@ function initEvents() {
     else closeSyncDlg();
   });
 
+  // Google Drive
+  const ddlg = $('#driveDlg');
+  ddlg.addEventListener('click', (e) => {
+    if (e.target === ddlg) return closeDriveDlg();
+    const b = e.target.closest('button');
+    if (!b) return;
+    const act = b.dataset.act;
+    if (act === 'connect') connectDrive();
+    else if (act === 'refresh') refreshRemoteList();
+    else if (act === 'uploadAll') uploadAllBooks();
+    else if (act === 'disconnect') disconnectDrive();
+    else if (act === 'cancel') closeDriveDlg();
+  });
+  $('#driveList').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.download) {
+      const item = remoteByFileId(b.dataset.download);
+      if (item) downloadRemote(item);
+    } else if (b.dataset.del) {
+      const item = remoteByFileId(b.dataset.del);
+      if (item) deleteRemote(item);
+    }
+  });
+  const cdlg = $('#driveCodeDlg');
+  cdlg.addEventListener('click', (e) => {
+    if (e.target === cdlg) return closeDriveCodeDlg();
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.act === 'copy') copyDeviceCode();
+    else if (b.dataset.act === 'open') openDriveExternal();
+    else if (b.dataset.act === 'cancel') closeDriveCodeDlg();
+  });
+  $('#driveVerifyUrl').addEventListener('click', (e) => {
+    // 安卓 WebView 里 target=_blank 不一定能开；统一交给系统浏览器
+    if (Android && Android.openUrl) {
+      e.preventDefault();
+      openDriveExternal();
+    }
+  });
+
   initViewer();
 }
 
@@ -1735,6 +2353,14 @@ async function backToShelf() {
 
 // 给安卓壳用：返回键
 window.appBack = function () {
+  if (!$('#driveCodeDlg').classList.contains('hidden')) {
+    closeDriveCodeDlg();
+    return true;
+  }
+  if (!$('#driveDlg').classList.contains('hidden')) {
+    closeDriveDlg();
+    return true;
+  }
   if (!$('#syncDlg').classList.contains('hidden')) {
     closeSyncDlg();
     return true;
@@ -1775,6 +2401,21 @@ window.onPdfPickFailed = function () {
   toast('没有选中文件');
 };
 
+// 安卓补选「原 PDF」：只把文件留下给云同步，不重新导入 / 解析
+window.onSourcePicked = async function (bookId, name) {
+  try {
+    const bytes = new Uint8Array(await (await fetch('__pdf__?t=' + Date.now())).arrayBuffer());
+    await attachSource(bookId, bytes, name || '');
+  } catch (e) {
+    pendingUploadId = null;
+    toast('读取选中的 PDF 失败：' + (e && e.message ? e.message : e), 4000);
+  }
+};
+window.onSourcePickFailed = function () {
+  pendingUploadId = null;
+  toast('没有选中文件');
+};
+
 // 安卓选完批注文件 / 存完批注文件回调
 window.onNotesPicked = function () {
   // 内容由桥同步交过来：不走 evaluateJavascript，大文件也不用担心转义
@@ -1790,7 +2431,62 @@ window.onNotesSaved = function (ok, name) {
 };
 
 // 调试/测试用：把内部状态挂出来
-window.__readin = { S, PG, goPage, layoutPaging, applyPaging, selInfo, updateSel, addNote, setNoteColor, removeNote, openNoteDlg, closeNoteDlg, saveNoteDlg, setTab, hideSelBar, hideNotePop, openNotePop, rerenderBlock, rerenderBlocks, exportNotes, importNotes, applyNotesFile, openBook, backToShelf, nio, gs, sync, syncAll, syncBook, syncCfg, openSyncDlg, closeSyncDlg, saveSyncDlg, testSyncDlg };
+window.__readin = {
+  S,
+  PG,
+  goPage,
+  layoutPaging,
+  applyPaging,
+  selInfo,
+  updateSel,
+  addNote,
+  setNoteColor,
+  removeNote,
+  openNoteDlg,
+  closeNoteDlg,
+  saveNoteDlg,
+  setTab,
+  hideSelBar,
+  hideNotePop,
+  openNotePop,
+  rerenderBlock,
+  rerenderBlocks,
+  exportNotes,
+  importNotes,
+  applyNotesFile,
+  openBook,
+  backToShelf,
+  nio,
+  gs,
+  sync,
+  syncAll,
+  syncBook,
+  syncCfg,
+  openSyncDlg,
+  closeSyncDlg,
+  saveSyncDlg,
+  testSyncDlg,
+  // Google Drive（端到端测试也从这里开）
+  drive,
+  driveauth,
+  driveCfg,
+  driveConnected,
+  openDriveDlg,
+  closeDriveDlg,
+  connectDrive,
+  disconnectDrive,
+  refreshRemoteList,
+  onCloudBook,
+  uploadLocalBook,
+  uploadLocalBookById,
+  uploadAllBooks,
+  downloadRemote,
+  deleteRemote,
+  remoteByFileId,
+  attachSource,
+  sha256Hex,
+  renderShelf,
+};
 
 // ------------------------------------------------------------------ 启动
 (async function main() {

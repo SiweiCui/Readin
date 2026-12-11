@@ -16,6 +16,7 @@
     <h1>书架</h1>
     <div class="shelf-actions">
       <button id="btnSync" class="btn-ghost">同步批注</button>
+      <button id="btnDrive" class="btn-ghost">云书架</button>
       <button id="btnImport" class="btn-primary">导入 PDF</button>
     </div>
   </header>
@@ -206,6 +207,48 @@
       <button class="txt-btn" data-act="cancel">取消</button>
       <button class="txt-btn" data-act="save">保存</button>
       <button class="txt-btn primary" data-act="sync">保存并同步</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ Google Drive 书库 ============ -->
+<div id="driveDlg" class="dlg hidden">
+  <div class="dlg-box drive-box">
+    <div class="dlg-title">Google Drive 书库</div>
+    <div id="driveStatus" class="drive-status">还没有连接</div>
+    <div id="driveDisconnected" class="dlg-note">
+      在 Google Cloud Console 建一个 OAuth 客户端（类型选「TVs and Limited Input devices」），启用 Google Drive API，把 Client ID 和 secret 填在下面。Readin 只申请 drive.file 权限：只能看到它自己传到 Drive 的文件，不会碰你其他的文件。
+    </div>
+    <label class="fld"><span>ID</span><input id="driveClientId" type="text" placeholder="xxxxx.apps.googleusercontent.com" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label class="fld"><span>Secret</span><input id="driveClientSecret" type="password" placeholder="GOCSPX-…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <div id="driveConnected" class="hidden">
+      <div class="drive-actions">
+        <button class="txt-btn" data-act="refresh">刷新</button>
+        <button class="txt-btn" data-act="uploadAll">上传全部</button>
+        <button class="txt-btn danger" data-act="disconnect">断开</button>
+      </div>
+      <div id="driveList" class="cloud-list"></div>
+    </div>
+    <div id="driveNote" class="dlg-note"></div>
+    <div class="dlg-row">
+      <button class="txt-btn" data-act="cancel">关闭</button>
+      <button id="driveConnect" class="txt-btn primary" data-act="connect">连接 Google Drive</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ Google Drive：设备码授权 ============ -->
+<div id="driveCodeDlg" class="dlg hidden">
+  <div class="dlg-box">
+    <div class="dlg-title">在浏览器里授权</div>
+    <p class="dlg-note">打开下面的地址，输入这串代码，然后同意 Readin 访问它自己的 Drive 文件夹。</p>
+    <div id="driveUserCode" class="device-code">----</div>
+    <a id="driveVerifyUrl" class="device-url" href="https://www.google.com/device" target="_blank" rel="noopener"></a>
+    <div id="driveCodeStatus" class="dlg-note"></div>
+    <div class="dlg-row">
+      <button class="txt-btn" data-act="copy">复制</button>
+      <button class="txt-btn" data-act="open">打开浏览器</button>
+      <button class="txt-btn" data-act="cancel">取消</button>
     </div>
   </div>
 </div>

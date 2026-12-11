@@ -6,8 +6,8 @@ README.md 是作者写给用户看的，这里不重复。
 ## 这是什么
 
 Readin 把 pdf2zh / BabelDOC 生成的「双语对照」PDF（以及普通单语 PDF）在本地转成
-手机上的电子书界面：解析段落、章节、插图、表格、公式，支持高亮和评论。文件不上传，
-解析和存储都在设备本地。
+手机上的电子书界面：解析段落、章节、插图、表格、公式，支持高亮和评论。默认都在设备
+本地；只有用户主动连接 Google Drive 后，原 PDF 才会同步到他自己的 Drive（见下文）。
 
 - 公开仓库：<https://github.com/SiweiCui/Readin>
 - 形态：一套纯静态 Web（`web/`）+ 一个 Android WebView 壳（`android/`）
@@ -24,8 +24,11 @@ web/                浏览器端源码，也是安卓 assets 的来源
   js/app.js         界面与交互：渲染块、目录、设置、高亮评论、翻页、图片查看器
   js/convert.js     解析器：PDF → blocks（版面、配对、段落、章节、图表公式）
   js/pdfview.js     pdf.js 封装：打开 PDF、整页渲染、局部裁剪
-  js/db.js          IndexedDB：books / content / images / notes
+  js/db.js          IndexedDB：books / content / images / notes / files
   js/notesio.js     批注导出 / 导入：格式、按摘录重定位、合并（纯函数，不碰 DOM / db）
+  js/drive.js       Google Drive 书库：列举 / 分块上传 / Range 下载 / 删除
+  js/driveauth.js   OAuth device flow + refresh token
+  js/hash.js        SHA-256 文件指纹、字节数格式化
   vendor/           产物，build_web.sh 生成，不入库
 tools/
   make_fixtures.mjs 生成端到端用的样本 PDF（Chromium 打印）
@@ -100,6 +103,37 @@ build_apk.sh        发版：打包 web → 端到端 → 构建签名 APK → �
   内容读进内存后由 `Android.takeNotes()` 同步交给页面（不进 `evaluateJavascript`，大文件不用转义）。
 - 端到端：`tools/e2e_notesio.mjs`——A 导出 → 空设备 B 导入 → 位置全错的 C 仍然落回原块。
 
+## 书怎么跨设备搬（Google Drive，`web/js/drive.js`）
+
+批注用 GitHub 同步，书太大，放 Google Drive。两边都只在用户明确配置后才走网络。
+
+- **权限**：OAuth device flow + `drive.file`（应用只看得到自己创建的文件），OAuth client
+  类型选「TVs and Limited Input devices」。client ID/secret 存本机设置；refresh / access
+  token 只写 LocalStorage，**绝不写进 GitHub、导出的批注或任何同步文件**。手机和电脑用
+  同一套 client，才看得到同一个 `Readin/`。不要用 service account JSON：客户端里放不下
+  私钥，也没法替用户访问他自己的 Drive。自建的 OAuth client 如果还在「测试」状态，要把
+  自己的 Google 账号加进测试用户；`drive.file` 不敏感，个人使用不需要 Google 审核。
+- **目录布局**：Drive 里一个 `Readin/` 文件夹，一本书就是一份 PDF（文件名 = 书名）。标题、
+  页数、解析器版本等放在文件的 `description` JSON 里；`appProperties` 只有
+  `readinType=book` / `readinHash=<sha256>` / `readinParser=<n>`，用来查询和去重。这样
+  用户在 Drive 里看到的是能直接打开的 PDF，不是一堆 sidecar。
+- **认书键**：原 PDF 字节的 sha256。上传前先 `findBook(hash)`，云端已有就只把 fileId
+  记到本机，不重复占空间；改名、换文件名都不影响。
+- **上传 / 下载**：上传走 resumable upload，8 MiB 一块（256 KiB 的倍数）；308 表示还差，
+  `Range` 问服务器收到哪儿了再续传。下载走 Range 分块，拼完校验 sha256，不一致报
+  `verify` 错，不写进书架。
+- **本机留不留原 PDF**：没连 Drive 时只存解析结果，省空间；连了 Drive 的书会把原 PDF
+  存进 IndexedDB 的 `files` 表（DB v3）。老书没有原 PDF 时，书架上的 ☁ 会让用户补选一次
+  （桌面 `<input type=file>`，安卓 `Android.pickSource`），只存文件，不重新解析。
+- **删除**：云书架的「删除」只删 Drive 上的文件；本机的书、批注和原 PDF 都不动，meta
+  里的 `drive` 清空。
+- **授权过期**：access token 过期用 refresh token 自动换，只有 refresh token 被撤销才需要
+  重新连接。阅读进度目前仍只在本机，进度同步还没做。
+- **端到端**：`tools/e2e_drive.mjs` 起一个假 OAuth + 假 Drive（真 CORS / 预检、真分块、
+  真 Range），两个浏览器上下文当两台设备：A 连上 → 导入 → 上传；B 连上 → 云书架 → 下载
+  → 解析。另有 17 MB 分块、坏字节校验、重复上传、token 刷新、老书补原 PDF。它不碰真
+  Google；真机连接要自己在 Cloud Console 里建 OAuth 客户端。
+
 ## 开发要领
 
 1. **克隆下来先装依赖**：`cd tools && npm install`，再 `./build_web.sh`。`web/vendor/` 和
@@ -147,5 +181,14 @@ build_apk.sh        发版：打包 web → 端到端 → 构建签名 APK → �
   有对应断言，样本里也专门放了一段 72 字符的校验值。
 - **翻页模式**把正文排成多列：`column-width` = 内容区宽度，栏间距 = 左右内边距之和，
   `scrollLeft = 页码 × 栏宽` 翻页。块被栏边界劈开时会出现一页几乎全空。
+- **Google Drive 的 resumable 上传靠响应头 `Location`**：跨域读取必须由服务器在
+  `Access-Control-Expose-Headers` 里放出来。用未授权请求探到 Google 的 401 响应没有列
+  `Location`；成功响应按文档应该会带，但还没在真机上验证。真机上如果报「Google 没有
+  返回上传地址」，先查 CORS 暴露头，别急着改分块逻辑。`e2e_drive.mjs` 的假服务器是按
+  成功响应会暴露来实现的。
+- **`openPdf(data)` 会把传入的 buffer 转移给 worker**：之后再读 `data.length` 会变成 0。
+  要保存或再次使用的字节必须在 `openPdf` 之前复制出来——`importPdf` 里先算 sha256、
+  把原 PDF 做成 Blob，再交给 pdf.js。否则会出现指纹正常、但 `files` 表里存的是 0 字节、
+  上传时报「原 PDF 是空的」。
 - `convert_cli.mjs --page` 碰到公式块会崩（公式块的 `b.en` 是 undefined），那个 CLI 只适合
   看文本块，要看公式得直接 dump 整本的 JSON。

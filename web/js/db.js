@@ -1,6 +1,6 @@
 // IndexedDB 封装：书的元信息、转换结果（JSON）、裁剪出来的图片（Blob）
 const DB_NAME = 'readin';
-const DB_VER = 2;
+const DB_VER = 3;
 
 let dbp = null;
 
@@ -16,6 +16,9 @@ export function openDb() {
       if (!db.objectStoreNames.contains('notes')) {
         db.createObjectStore('notes', { keyPath: 'id' }).createIndex('bookId', 'bookId', { unique: false });
       }
+      // 原 PDF：云同步要上传它，解析器升级后也可能靠它重新解析。没有这个 store 的老库
+      // 在升级时不用补数据——老书就是没有源文件，界面会提示重新导入。
+      if (!db.objectStoreNames.contains('files')) db.createObjectStore('files', { keyPath: 'id' });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -86,11 +89,33 @@ export async function getImage(key) {
   return r ? r.blob : null;
 }
 
+// ---- 原始 PDF（只给云同步和重新解析用）
+export async function putFile(id, blob, info = {}) {
+  const db = await openDb();
+  const t = tx(db, ['files'], 'readwrite');
+  t.objectStore('files').put({ id, blob, name: info.name || '', size: blob.size, savedAt: Date.now() });
+  await done(t);
+}
+
+export async function getFile(id) {
+  const db = await openDb();
+  const r = await reqp(tx(db, ['files'], 'readonly').objectStore('files').get(id));
+  return r ? r : null;
+}
+
+export async function deleteFile(id) {
+  const db = await openDb();
+  const t = tx(db, ['files'], 'readwrite');
+  t.objectStore('files').delete(id);
+  await done(t);
+}
+
 export async function deleteBook(id) {
   const db = await openDb();
-  const t = tx(db, ['books', 'content', 'images', 'notes'], 'readwrite');
+  const t = tx(db, ['books', 'content', 'images', 'notes', 'files'], 'readwrite');
   t.objectStore('books').delete(id);
   t.objectStore('content').delete(id);
+  t.objectStore('files').delete(id);
   const idx = t.objectStore('images').openCursor();
   await new Promise((resolve, reject) => {
     idx.onsuccess = () => {

@@ -54,7 +54,7 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 }
 .btn-ghost { color: var(--muted); padding: 8px 16px; font-size: 15px; }
 .btn-danger { color: #e5484d; padding: 10px 4px; font-size: 15px; }
-.shelf-actions { display: flex; align-items: center; gap: 2px; }
+.shelf-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; flex-wrap: wrap; }
 
 .book-list { flex: 1; overflow-y: auto; padding: 8px 12px calc(24px + var(--safe-bottom)); }
 .book {
@@ -72,6 +72,9 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .book-bar { height: 3px; border-radius: 2px; background: var(--rule); margin-top: 8px; overflow: hidden; }
 .book-bar i { display: block; height: 100%; background: var(--accent); width: 0; }
 .book-del { color: var(--muted); padding: 8px; font-size: 18px; }
+.book-cloud { color: var(--muted); padding: 8px; font-size: 17px; line-height: 1; opacity: .55; }
+.book-cloud.on { color: var(--accent); opacity: 1; }
+.book-cloud.off { opacity: .28; }
 
 .empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); text-align: center; padding: 0 40px; }
 .empty-icon { font-size: 46px; margin-bottom: 8px; }
@@ -298,6 +301,25 @@ body.no-comments .anno { display: none; }
 }
 .dlg-note { font-size: 13px; color: var(--muted); line-height: 1.55; margin-top: 10px; min-height: 20px; }
 .dlg-note.err { color: #e5484d; }
+
+/* Google Drive 书库 */
+.drive-box { max-height: 88vh; overflow-y: auto; }
+.drive-status { font-size: 13px; color: var(--muted); margin: 2px 0 2px; }
+.drive-status.ok { color: var(--accent); }
+.drive-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.cloud-list { margin-top: 10px; border-top: 1px solid var(--rule); }
+.cloud-item { display: flex; align-items: center; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--rule); }
+.cloud-main { flex: 1; min-width: 0; }
+.cloud-name { font-size: 14.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cloud-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+.cloud-empty { padding: 18px 0 6px; font-size: 13px; color: var(--muted); text-align: center; }
+.txt-btn:disabled { opacity: .45; }
+.device-code {
+  font: 600 30px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 3px; text-align: center; padding: 14px 0 6px; color: var(--fg);
+  -webkit-user-select: text; user-select: text;
+}
+.device-url { display: block; font-size: 14px; color: var(--accent); word-break: break-all; text-align: center; margin: 2px 0 4px; }
 
 /* 抽屉里的 目录 / 批注 切换 */
 .drawer-tabs { flex: 1; display: flex; gap: 4px; }
