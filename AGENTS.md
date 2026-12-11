@@ -29,7 +29,8 @@ web/                浏览器端源码，也是安卓 assets 的来源
   vendor/           产物，build_web.sh 生成，不入库
 tools/
   make_fixtures.mjs 生成端到端用的样本 PDF（Chromium 打印）
-  fixtures/         入库的样本：dual.compare.pdf / mono-zh.pdf / mono-en.pdf
+  make_scan_fixture.mjs 生成影印版样本：整页位图 + 不可见 OCR 文字层
+  fixtures/         入库的样本：dual.compare.pdf / mono-zh.pdf / mono-en.pdf / scan.ocr.pdf
   e2e_*.mjs         端到端检查
   chk_boxes.mjs     乱码方框检查（私用区字符、替换字符）
   convert_cli.mjs   在 node 里跑解析器，对着基准数据验证用
@@ -55,6 +56,34 @@ build_apk.sh        发版：打包 web → 端到端 → 构建签名 APK → �
 - **公式**（`formulaRegions`）：数学字符密集、数学字体名、短行、上下留白的带等号 ASCII 行。
 - 落在图 / 表 / 公式区域里的行不进正文流，改为按 `cropScale` / `formulaScale` 裁剪成图。
 - **页眉页脚**（`detectBands`）：出现在一半以上页面、且落在页面顶 / 底 10% 的行会被丢掉。
+
+## 影印版（扫描件 + OCR 文字层）
+
+扫描页在 PDF 里就是一整张位图，没有矢量线条可用；但如果有 OCR 文字层，正文、图注和
+图内标签仍然带着位置，图区只能从文字层反推。相关代码在 `convert.js` 的「影印版版面」
+一节，入口是 `scanRegions`。
+
+- **识别**（`convertPdf` pass 1）：`pageGraphics` 走一遍 operator list；某页有一张
+  ≥ 0.9 页宽、≥ 0.85 页高的位图就算 `scan`。这张整页底图**不能**再当普通插图区域，
+  否则会把整页文字都吞进裁剪图。
+- **OCR 层的噪声**：`ÿ` 是缺字形占位符，`cleanOcrText` 清掉；字号和基线都带抖，
+  `pageLines` 用封顶的基线容差、先按 x 排序再量词距、`weightedMedianSize` 取字号；
+  表格线/边框常被读成几十到几百 pt 的纯标点行，`size > 48` 且不含字母数字的行丢掉。
+- **图注是锚点**（`findScanCaptions`）：`图/表/Figure/Table + 编号`，字号不超过正文
+  （正文里「图4-2给出了…」这种引用不算）。图注往上吸收图内标签（`island`）：起点比
+  正文左边距右 24pt 以上，或同一基线上有右邻列；碰到横向压过来的整行正文就停
+  （`captionRegion`）。图注只有真的框出图区时才可信，否则仍按正文段落渲染
+  （`scanSides.captionLines`）。
+- **没有图注的图**：`looseRegions` 把被正文隔开的孤立标签簇聚成图区，夹在正常行距里
+  的小簇会被当成行内小图丢掉。
+- **裁剪**：图 / 表 / 公式区域仍然走 `renderCrop`，从渲染后的扫描页上裁，电路、表格线、
+  图里的公式都保留；图内标签被吸收进区域，不会作为正文重复出现。
+- **框**：非扫描页的图区如果几乎被文字填满且够宽，会降级成 `box`，文字留在正文流里
+  （可选中）；扫描页的图区永远走裁剪，不参与这个降级。
+- **整页兜底**：扫描页一个字都没认出来时，把整页裁成一张 `fig`，至少不会凭空少一页。
+- 标题/图注分类在 `convertPdf` 里单独做：编号小节标题看 `SEC_HEAD` + 字号，图注必须
+  是 `captionLines` 里的行。端到端样本是 `fixtures/scan.ocr.pdf`（第 1 页有正文、图注和
+  图内标签，第 2 页只有图没有文字层），由 `make_scan_fixture.mjs` 生成。
 
 ## 批注怎么跨设备搬（`web/js/notesio.js`）
 
@@ -89,11 +118,12 @@ build_apk.sh        发版：打包 web → 端到端 → 构建签名 APK → �
    一样，每次构建现生成会让工作区永远是脏的。改了 `make_fixtures.mjs` 的内容要手动跑
    `node tools/make_fixtures.mjs`，把新 PDF 一起提交。脚本排版时会量每一页的内容到哪儿，
    超出页面（会被 `overflow:hidden` 悄悄裁掉）或伸进底下 10%（会被解析器当页眉页脚丢掉）
-   就报警。
+   就报警。影印版样本 `scan.ocr.pdf` 由 `make_scan_fixture.mjs` 生成，改了脚本同样要手动
+   跑 `node tools/make_scan_fixture.mjs` 并提交新的 PDF。
 7. **拿真书过一遍**：`PDF=/path/to/book.pdf ./build_apk.sh`。
 8. **提交信息**：`type(scope): description`，type 和 scope 用英文，正文用中文，结尾加
    `Co-Authored-By: Claude Code <noreply@anthropic.com>`。
-9. **README.md 的文字是作者自己写的**，不要改。
+9. **README.md 的文字是作者自己写的**；除非作者明确要求，不要改。
 10. **Chromium 路径写死在 e2e 脚本里**（`/root/.cache/ms-playwright/chromium-1248/...`），
     换机器要改。`playwright-core` 从 `tools/node_modules` 解析，所以这些脚本要放在
     `tools/` 下跑。
@@ -101,6 +131,13 @@ build_apk.sh        发版：打包 web → 端到端 → 构建签名 APK → �
 
 ## 已知的坑
 
+- **CMap / 标准字体路径必须传绝对 URL**：`openPdf` 里的 `cMapUrl` / `standardFontDataUrl`
+  是交给 pdf.js worker 去 fetch 的，worker 里的相对路径按 worker 脚本
+  （`/vendor/pdf.worker.js`）解析——写 `vendor/cmaps/` 实际会请求
+  `/vendor/vendor/cmaps/` 并 404。加载不到外部 CMap 时，pdf.js 会把用
+  `UniGB-UCS2-H` 这类编码的中文整段丢掉，只剩零星的拉丁字符，看起来像「OCR 层全是
+  碎片」。现在用 `new URL('vendor/', document.baseURI).href` 拼绝对路径；改这段后要拿
+  带外部 CMap 的中文 PDF 验证，BabelDOC / pdf2zh 的书通常内嵌字体，不会暴露这个问题。
 - **选字走的是系统原生选字**（`.content` 上有 `user-select: text`）。Android 框架会在选区
   上方画自己的复制菜单，那是盖在 WebView 之上的浮层，z-index 拦不住。所以高亮工具条
   `#selBar` 钉在屏幕底部，不跟着选区走。想彻底去掉系统菜单得在壳里设

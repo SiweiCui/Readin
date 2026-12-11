@@ -38,11 +38,16 @@ function isFlat(canvas) {
 export async function openPdf(data) {
   const worker = new Worker('vendor/pdf.worker.js');
   pdfjsLib.GlobalWorkerOptions.workerPort = worker;
+  // CMap / 标准字体是 worker 自己去 fetch 的，worker 里的相对路径按 worker
+  // 脚本的位置（/vendor/pdf.worker.js）解析：写成 'vendor/cmaps/' 会变成
+  // /vendor/vendor/cmaps/ 而 404。外部 CMap（UniGB-UCS2-H 之类）加载不到时，
+  // pdf.js 会把用这类编码的中文整段丢掉，只剩零星的拉丁字符。
+  const vendor = new URL('vendor/', document.baseURI).href;
   const task = pdfjsLib.getDocument({
     data,
-    cMapUrl: 'vendor/cmaps/',
+    cMapUrl: vendor + 'cmaps/',
     cMapPacked: true,
-    standardFontDataUrl: 'vendor/standard_fonts/',
+    standardFontDataUrl: vendor + 'standard_fonts/',
     verbosity: 0,
   });
   const doc = await task.promise;

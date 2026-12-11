@@ -5,6 +5,7 @@ Readin 是一个面向移动端的本地 PDF 阅读器。它可以将 [pdf2zh](h
 ## 功能
 
 - 自动解析 PDF 的段落、章节、图片、表格和公式
+- 支持带 OCR 文字层的影印版 PDF：正文可选中，插图、表格和公式从原扫描页裁出
 - 支持双语、仅中文和仅英文显示
 - 支持滚动阅读和分页阅读
 - 提供目录跳转、阅读进度、字号、字体、行距和主题设置
@@ -46,6 +47,8 @@ python3 -m http.server 8000
 长按正文，或在桌面端拖选文字，即可使用颜色高亮或添加评论。点击已有高亮可以修改颜色、编辑评论或删除批注。批注保存在设备本地，重新打开应用后仍然可用。
 
 对于没有双语对照页的普通 PDF，Readin 会根据文字内容判断主要语言，并将全文作为中文或英文显示。
+
+影印版 PDF 只要是「整页扫描图 + OCR 文字层」的形式，也按普通文字书解析：正文仍可选中和高亮，插图和表格会从原扫描页上裁剪显示。没有文字层的扫描页会以整页图片的形式保留，不会被跳过。
 
 ## 从源码构建
 
@@ -99,5 +102,6 @@ node tools/e2e_desktop.mjs <pdf>
 node tools/e2e_features.mjs <pdf>
 node tools/e2e_notes.mjs <pdf>
 node tools/chk_boxes.mjs <pdf>
+node tools/e2e_scan.mjs
 node tools/e2e_dbupgrade.mjs
 ```

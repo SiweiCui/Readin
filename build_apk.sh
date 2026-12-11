@@ -53,6 +53,7 @@ run() {
 for f in dual.compare.pdf mono-zh.pdf mono-en.pdf; do
   [ -f "tools/fixtures/$f" ] || { echo "✗ 缺 tools/fixtures/$f：跑 node tools/make_fixtures.mjs 生成后一起提交" >&2; exit 1; }
 done
+[ -f tools/fixtures/scan.ocr.pdf ] || { echo "✗ 缺 tools/fixtures/scan.ocr.pdf：跑 node tools/make_scan_fixture.mjs 生成后一起提交" >&2; exit 1; }
 PDF=${PDF:-tools/fixtures/dual.compare.pdf}
 
 echo "== 端到端（PDF=$PDF）=="
@@ -65,6 +66,7 @@ run test_plansync tools/test_plansync.mjs
 run e2e_sync     tools/e2e_sync.mjs     "$PDF"
 run e2e_progress tools/e2e_progress.mjs "$PDF"
 run e2e_mono     tools/e2e_mono.mjs
+run e2e_scan     tools/e2e_scan.mjs
 
 # 方框检查不打 OK/FAIL，单独看扫描结果里的私用区字符和替换字符数
 out=$(node tools/chk_boxes.mjs "$PDF" 2>&1) || { echo "$out"; echo "✗ chk_boxes 运行失败" >&2; exit 1; }

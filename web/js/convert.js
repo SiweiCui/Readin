@@ -44,6 +44,22 @@ const PUA_MAP = {
 // CJK 兼容表意文字（U+F900–U+FAFF、U+2F800–U+2FA1F）同样没有字形，规范化成统一汉字
 const COMPAT = /[\uF900-\uFAFF\u{2F800}-\u{2FA1F}]/gu;
 
+// 扫描件的 OCR 文字层里，字体缺字形的位置常被写成 'ÿ'（U+00FF）；中文书里
+// 它几乎总是标点/间隔的占位符，换成空格最不碍读。
+function cleanOcrText(t) {
+  return t
+    .replace(/ÿ+/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+}
+
+// OCR 层会把「4.1.1  标题」「图4-1  标题…」拆成两段：编号/图号和后面的文字
+// 同基线、只隔一个空格。断行时不能按普通词距把它们分开。
+const SEC_NO = /^\d+(?:\.\d+)+$/;
+const SEC_HEAD = /^(\d+(?:\.\d+){1,3})(?![\d.])(.*)$/;
+const CAP_LABEL = /^(?:图|表|figure|fig\.?|table)\s*[\d一二三四五六七八九十]+(?:[-－—.．]\d+)?[.．]?$/i;
+const CAP_HEAD = /^(?:图|表|figure|fig\.?|table)\s*[\d一二三四五六七八九十]/i;
+
 export function squeeze(text) {
   return text
     .replace(CTRL, '')
@@ -73,6 +89,25 @@ const median = (arr) => {
   const m = s.length >> 1;
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 };
+
+// 一行里 OCR 偶尔会把某个标点/下划线的字号算成几十 pt。按文字长度加权取中位数，
+// 别让一个 0.5pt 宽的「__」把整行的字号和行距带跑。
+function weightedMedianSize(items) {
+  const a = [];
+  for (const it of items) {
+    if (!it.str || !it.str.trim() || it.x1 - it.x0 < 0.5) continue;
+    a.push([it.size, it.str.trim().length]);
+  }
+  if (!a.length) return 0;
+  a.sort((p, q) => p[0] - q[0]);
+  const total = a.reduce((s, p) => s + p[1], 0);
+  let acc = 0;
+  for (const [size, w] of a) {
+    acc += w;
+    if (acc * 2 >= total) return size;
+  }
+  return a[a.length - 1][0];
+}
 const union = (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
 const inside = (a, b, pad = 2) => a[0] >= b[0] - pad && a[1] >= b[1] - pad && a[2] <= b[2] + pad && a[3] <= b[3] + pad;
 const overlaps = (a, b, pad = 0) => a[0] < b[2] + pad && a[2] > b[0] - pad && a[1] < b[3] + pad && a[3] > b[1] - pad;
@@ -206,18 +241,19 @@ export async function pageLines(page, pageH, mid, fontCache) {
     for (let i = 1; i < arr.length; i++) {
       const a = arr[i - 1];
       const b = arr[i];
-      if (Math.abs(a.base - b.base) <= Math.max(1.5, 0.35 * Math.max(a.size, b.size))) {
+      if (Math.abs(a.base - b.base) <= 2) {
         const g = b.x0 - a.x1;
         if (g > 0 && g < 60) allGaps.push(g);
       }
     }
     const pageMed = allGaps.length ? median(allGaps) : 0;
 
-    // 先按基线分组
+    // 先按基线分组。容差跟字号走但要封顶：扫描件的 OCR 层偶尔把标点/下划线
+    // 的字号算成几十 pt，按 0.35×字号算出来的容差会把相邻两三行并成一行。
     const groups = [];
     for (const it of arr) {
       const g = groups[groups.length - 1];
-      const tol = Math.max(1.5, 0.35 * Math.max(g ? g.size : it.size, it.size));
+      const tol = Math.max(1.5, Math.min(3, 0.35 * Math.max(g ? g.size : it.size, it.size)));
       if (g && Math.abs(g.base - it.base) <= tol) {
         g.items.push(it);
         g.size = Math.max(g.size, it.size);
@@ -225,19 +261,34 @@ export async function pageLines(page, pageH, mid, fontCache) {
     }
     // 再在组内找断点：并排两栏之间只有一个异常大的空隙；
     // 而两端对齐的窄栏是「每个词距都很大」，不能拆——所以参照物取本行最小词距。
+    // 扫描件的 OCR 层还要求两件事：① 组内先按 x 排序再量空隙（基线抖动会把顺序打乱）；
+    // ② 阈值不能有 18pt 那么高——图注/图内标签离正文常常只有 10~15pt。
     const lines = [];
     for (const g of groups) {
-      const its = g.items;
+      const its = g.items.slice().sort((a, b) => a.x0 - b.x0);
       const gaps = [];
       for (let i = 1; i < its.length; i++) gaps.push(its[i].x0 - its[i - 1].x1);
       const ref = gaps.length >= 2 ? Math.min(...gaps) : pageMed;
-      const thr = Math.max(12, 0.9 * g.size, 2.2 * ref, 18);
-      let cur = { base: g.base, size: g.size, items: [its[0]], side };
+      const lineSize = weightedMedianSize(its) || g.size;
+      const thr = Math.max(10, 0.9 * lineSize, 2.2 * ref);
+      let cur = { base: g.base, items: [its[0]], side };
+      let capJoin = false; // 正在把同一基线上的图注后半句并回来
       for (let i = 1; i < its.length; i++) {
+        const n = its[i];
+        const text = cur.items.map((x) => x.str).join('').trim();
         if (gaps[i - 1] > thr) {
+          const nt = n.str.trim();
+          const secJoin = SEC_NO.test(text) && /^[\p{L}\p{N}]/u.test(nt);
+          const capStart = CAP_LABEL.test(text) && !CAP_HEAD.test(nt);
+          if (secJoin || (capJoin && !CAP_HEAD.test(nt)) || capStart) {
+            cur.items.push(n);
+            if (capStart) capJoin = true;
+            continue;
+          }
           lines.push(cur);
-          cur = { base: g.base, size: g.size, items: [its[i]], side };
-        } else cur.items.push(its[i]);
+          cur = { base: g.base, items: [n], side };
+          capJoin = false;
+        } else cur.items.push(n);
       }
       lines.push(cur);
     }
@@ -245,7 +296,7 @@ export async function pageLines(page, pageH, mid, fontCache) {
       ln.items.sort((a, b) => a.x0 - b.x0);
       ln.x0 = Math.min(...ln.items.map((i) => i.x0));
       ln.x1 = Math.max(...ln.items.map((i) => i.x1));
-      ln.size = Math.max(...ln.items.map((i) => i.size));
+      ln.size = weightedMedianSize(ln.items) || Math.max(...ln.items.map((i) => i.size));
       ln.bold = ln.items.some((i) => i.bold);
       ln.italic = ln.items.every((i) => i.italic);
       ln.font = ln.items[0].font;
@@ -253,7 +304,8 @@ export async function pageLines(page, pageH, mid, fontCache) {
       ln.top = pageH - ln.base; // 基线的自上而下坐标
       ln.bbox = [ln.x0, ln.top - 0.8 * ln.size, ln.x1, ln.top + 0.25 * ln.size];
     }
-    sides[side] = lines.filter((l) => l.text);
+    // OCR 层会把表格竖线/边框读成字号几百 pt 的「_」「—」，它们会变成假标题
+    sides[side] = lines.filter((l) => l.text && !(l.size > 48 && !/[\p{L}\p{N}]/u.test(l.text)));
   }
   sides.ghosts = ghosts;
   return sides;
@@ -616,7 +668,6 @@ export function buildParagraphs(lines, col) {
       paras.push(cur);
     }
     cur.lines.push(ln);
-    cur.size = Math.max(cur.size, ln.size);
     if (gap > 2 && gap < 40) {
       recent.push(gap);
       if (recent.length > 5) recent.shift();
@@ -627,6 +678,8 @@ export function buildParagraphs(lines, col) {
   }
   for (const p of paras) {
     const raw = p.lines.map((l) => l.text).join(' ');
+    // 段内各行的字号取中位数：OCR 会给个别行估出离谱的字号，取最大值会把整段抬成标题
+    p.size = median(p.lines.map((l) => l.size));
     p.text = squeeze(raw);
     p.bbox = p.lines.map((l) => l.bbox).reduce(union);
     p.top = p.lines[0].top;
@@ -642,6 +695,23 @@ export function buildParagraphs(lines, col) {
   return paras;
 }
 
+/** 用一组行重建段落对象（拆分被 OCR 并进正文的编号标题时用）。 */
+function reflowPara(p, lines) {
+  const raw = lines.map((l) => l.text).join(' ');
+  const q = { ...p, lines };
+  q.size = median(lines.map((l) => l.size));
+  q.text = squeeze(raw);
+  q.bbox = lines.map((l) => l.bbox).reduce(union);
+  q.top = lines[0].top;
+  q.bottom = lines[lines.length - 1].bbox[3];
+  q.bold = lines.every((l) => l.bold);
+  q.italic = lines.every((l) => l.italic);
+  q.bullet = isBullet(raw) || lines.some((l) => l.mark);
+  q.num = /^\(?\d{1,2}[.)、]|^\(?[a-z][.)]\s/.test(q.text);
+  q.nLines = lines.length;
+  return q;
+}
+
 // ---------------------------------------------------------------- 页眉页脚
 
 /**
@@ -650,33 +720,440 @@ export function buildParagraphs(lines, col) {
  * 只看「位置重复」会把每页第一行正文误判成页眉，所以第 ③ 条不能省。
  */
 export function detectBands(pagesLines, pageH, minShare = 0.5) {
-  const bins = new Map();
+  // 先按「去掉数字后的文字」分组，再要求位置稳定。
+  // 不能先按基线分桶：扫描件的 OCR 基线有 ±4pt 抖动，同一行页眉会被拆进几个桶里，
+  // 每桶都不够半数，页眉就漏掉了。
+  const groups = new Map();
   for (const pl of pagesLines) {
     for (const side of ['L', 'R']) {
       for (const ln of pl.lines[side]) {
         const frac = ln.top / pageH;
         if (frac > 0.1 && frac < 0.9) continue;
         if (ln.text.length > 120) continue;
-        const key = side + ':' + Math.round(ln.base / 4) * 4;
-        if (!bins.has(key)) bins.set(key, { side, base: ln.base, texts: new Map() });
-        const b = bins.get(key);
         const norm = ln.text.replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '').replace(/\d+/g, '#').replace(/\s+/g, '');
-        b.texts.set(norm, (b.texts.get(norm) || 0) + 1);
+        if (!norm) continue;
+        const key = side + ':' + norm;
+        let g = groups.get(key);
+        if (!g) groups.set(key, (g = { side, bases: [], pages: new Set() }));
+        g.bases.push(ln.base);
+        g.pages.add(pl);
       }
     }
   }
   const total = pagesLines.length || 1;
   const out = [];
-  for (const b of bins.values()) {
-    const pages = [...b.texts.values()].reduce((s, n) => s + n, 0);
-    const top = Math.max(...b.texts.values());
-    if (pages >= minShare * total && top >= 0.8 * pages) out.push({ side: b.side, base: b.base });
+  for (const g of groups.values()) {
+    if (g.pages.size < minShare * total) continue;
+    const base = median(g.bases);
+    const near = g.bases.filter((b) => Math.abs(b - base) <= 8).length;
+    if (near < 0.8 * g.bases.length) continue; // 同一句话在页顶/页底到处跑 → 不是页眉
+    out.push({ side: g.side, base });
   }
   return out;
 }
 
 export function inBand(ln, bands) {
   return bands.some((b) => b.side === ln.side && Math.abs(b.base - ln.base) <= 6);
+}
+
+// ---------------------------------------------------------------- 影印版版面
+//
+// 扫描页整页就是一张图，PDF 里的图片 / 矢量包围盒帮不上忙。图区只能从 OCR 文字层反推：
+//   ① 图注（「图 4-1 …」）是可靠的锚点，图一般在它上方；
+//   ② 图里的标签起点通常偏右，或者和多栏表格 / 代码清单的其他列同基线；
+//   ③ 正文行的特征是：从左边界起排，并且不会和右侧标签同基线。
+// 找到图区后仍然走 renderCrop：从扫描页上裁，图里的线条、电路、表格都在。
+
+const overlapX = (a0, a1, b0, b1) => Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
+// 图注块只有 bbox，没有 x0/x1；两种对象都要能算中心
+const centerX = (o) => ((o.x0 != null ? o.x0 : o.bbox[0]) + (o.x1 != null ? o.x1 : o.bbox[2])) / 2;
+const lineCenterInside = (l, r, pad = 2) => {
+  const cx = centerX(l);
+  const cy = (l.bbox[1] + l.bbox[3]) / 2;
+  return cx >= r[0] - pad && cx <= r[2] + pad && cy >= r[1] - pad && cy <= r[3] + pad;
+};
+
+function findScanCaptions(lines, bodySize, pitch, islandSeed, colX0, colX1) {
+  const byTop = [...lines].sort((a, b) => a.top - b.top || a.x0 - b.x0);
+  const capLines = new Set();
+  const caps = [];
+  const medianSize = (block) => {
+    const a = block.lines.map((x) => x.size).sort((m, n) => m - n);
+    return a[Math.floor(a.length / 2)];
+  };
+  for (const l of byTop) {
+    if (capLines.has(l) || !CAPTION.test(l.text)) continue;
+    if (l.size > bodySize * 0.99) continue; // 正文里「图 4-2 给出了…」这种引用不是图注
+    // 图注通常贴着图内的标签，下面才是正文；如果紧挨着的上下两行都是正文，
+    // 且横向也压着这一行，那它多半只是正文里提到图号，不能当图注。
+    const prev = byTop.filter((n) => n !== l && n.bbox[3] <= l.bbox[1] + 1).pop();
+    const next = byTop.find((n) => n !== l && n.bbox[1] >= l.bbox[3] - 1);
+    const w = Math.max(1, l.x1 - l.x0);
+    const ovPrev = prev ? overlapX(prev.x0, prev.x1, l.x0, l.x1) : 0;
+    const ovNext = next ? overlapX(next.x0, next.x1, l.x0, l.x1) : 0;
+    if (
+      prev &&
+      next &&
+      !islandSeed.has(prev) &&
+      !islandSeed.has(next) &&
+      ovPrev > 0.2 * w &&
+      ovNext > 0.2 * w
+    ) {
+      continue;
+    }
+    const block = { lines: [l], bbox: [...l.bbox], size: l.size, text: l.text };
+    capLines.add(l);
+    // OCR 常把一行图注按空隙拆成几段（「图4-1」+ 标题 + 后半句），先并回同一行
+    for (const n of byTop) {
+      if (n === l || capLines.has(n)) continue;
+      if (Math.abs(n.base - l.base) > 2 || n.x0 < l.x0 - 2) continue;
+      if (n.x0 > block.bbox[2] + 40) continue;
+      if (n.size > l.size + 2.5) continue;
+      if (CAPTION.test(n.text)) continue; // 旁边另一张图的图注
+      block.lines.push(n);
+      capLines.add(n);
+      block.bbox = union(block.bbox, n.bbox);
+      block.text += ' ' + n.text;
+    }
+    const sameBaseCount = block.lines.length; // 同一基线上并回来的分段，不算续行
+    let last = l;
+    let extra = 0;
+    for (const n of byTop) {
+      if (n === l || capLines.has(n) || extra >= 6) continue;
+      if (n.top <= l.top + 2) continue;
+      if (n.top - last.bbox[3] > 1.5 * pitch) continue;
+      // 图注字号一般比正文小一截；个别行 OCR 会估大，只要它还是窄行、
+      // 且左缘是缩进的（正文会从左边距起排），也按续行处理。
+      const narrow = n.x1 - n.x0 <= 0.9 * Math.max(1, colX1 - colX0) && n.x0 >= colX0 + 10;
+      if (n.size > medianSize(block) + 0.8 && !(n.size <= bodySize * 1.15 && narrow)) continue;
+      if (CAPTION.test(n.text)) continue; // 下一条图注，不是续行
+      // 续行从图注首行标题的右缘继续往右排（「图118 标题」的下一行可能更长），
+      // 所以只要求左缘落在图注块附近，右缘不设限——吸收后块会自己变宽。
+      // 正文行会从左边距重新起排，左缘检查能把它挡在外面。
+      if (n.x0 < block.bbox[0] - 15 || n.x0 > block.bbox[2] + 30) continue;
+      block.lines.push(n);
+      capLines.add(n);
+      block.bbox = union(block.bbox, n.bbox);
+      block.text += ' ' + n.text;
+      last = n;
+      extra++;
+    }
+    // 图注的正下方如果紧贴着从正文左边距起排的行，那这行是上一段的续行
+    // （中文段首缩进、续行回到左边距），刚并进来的「续行」其实是下面的正文。
+    // 图注首行本身也可能是段落的第一行，所以只有退掉这些正文大小的行之后
+    // 仍然贴着左边距，才判定整行不是图注。
+    const nextBelow = () => byTop.find((n) => !block.lines.includes(n) && n.bbox[1] >= block.bbox[3] - 1);
+    const bodyEdge = (n) =>
+      n &&
+      n.bbox[1] - block.bbox[3] <= 1.2 * pitch &&
+      n.x0 <= colX0 + 5 &&
+      !islandSeed.has(n) &&
+      // 候选行本身要像正文段落的段首：比左边距缩进几个字（图注通常从正文
+      // 左边距起排），而且在同一栏里、被下面那行横向压着。
+      l.x0 >= colX0 + 8 &&
+      l.x0 <= colX0 + 30 &&
+      overlapX(n.x0, n.x1, l.x0, l.x1) > 0.3 * (l.x1 - l.x0);
+    let below = nextBelow();
+    if (bodyEdge(below)) {
+      const cont = block.lines.slice(sameBaseCount);
+      const keep = cont.filter((n) => n.size <= l.size + 1.0);
+      if (keep.length < cont.length) {
+        const kept = new Set([...block.lines.slice(0, sameBaseCount), ...keep]);
+        for (const n of block.lines) if (!kept.has(n)) capLines.delete(n);
+        block.lines = block.lines.filter((n) => kept.has(n));
+        block.bbox = block.lines.map((n) => n.bbox).reduce(union);
+        block.text = block.lines.map((n) => n.text).join(' ');
+        below = nextBelow();
+      }
+      if (bodyEdge(below)) {
+        for (const n of block.lines) capLines.delete(n);
+        continue;
+      }
+    }
+    caps.push(block);
+  }
+  return { caps, capLines };
+}
+
+/** 图注上方：一路向上吸收图内标签，碰到横向压过来的正文行就停。 */
+function captionRegion(cap, caps, ctx) {
+  const { lines, capLines, island, colX0, colX1, pitch, topLimit, pageW, pageH } = ctx;
+  let x0 = cap.bbox[0];
+  let x1 = cap.bbox[2];
+  let topEdge = null;
+  const absorbed = [];
+  for (const l of [...lines].sort((a, b) => b.top - a.top)) {
+    if (capLines.has(l)) continue;
+    if (l.bbox[3] >= cap.bbox[1] - 1) continue; // 图注本身及以下
+    // 图内的标签允许一点横向误差；正文行必须真的压进当前图区，
+    // 否则左边距旁边的整栏正文会被误判成「压过来」（图在正文右侧时很常见）。
+    const hit = l.x1 >= x0 && l.x0 <= x1;
+    const hitLoose = l.x1 >= x0 - 6 && l.x0 <= x1 + 6;
+    if (island.has(l)) {
+      if (!hitLoose) continue;
+      absorbed.push(l);
+      x0 = Math.min(x0, l.x0);
+      x1 = Math.max(x1, l.x1);
+      continue;
+    }
+    if (hit) {
+      // 表格第一列常常只比正文左边距右几 pt，没被标成 island。它很短，
+      // 而且同一基线上有图内的右邻列，或者紧贴着上方一行图内文字（图内行距
+      // 很密）——仍是图的一部分。真正的正文行是整行宽，不会满足这些条件。
+      const lw = l.x1 - l.x0;
+      const rowMate = lines.some(
+        (a) =>
+          island.has(a) &&
+          Math.abs(a.base - l.base) <= 2 &&
+          (l.x1 <= a.x0 + 2 || a.x1 <= l.x0 + 2) &&
+          a.x0 >= x0 - 6 &&
+          a.x1 <= x1 + 6,
+      );
+      const tightAbove =
+        absorbed.length > 0 &&
+        lines.some(
+          (a) =>
+            island.has(a) &&
+            a.bbox[3] <= l.bbox[1] + 1 &&
+            l.bbox[1] - a.bbox[3] <= 0.35 * pitch &&
+            a.x0 >= x0 - 6 &&
+            a.x1 <= x1 + 6,
+        );
+      if (lw <= 0.35 * Math.max(1, colX1 - colX0) && l.x0 <= colX0 + 30 && (rowMate || tightAbove)) {
+        absorbed.push(l);
+        x0 = Math.min(x0, l.x0);
+        x1 = Math.max(x1, l.x1);
+        continue;
+      }
+      topEdge = l.bbox[3] + 2; // 正文行：图区到此为止
+      break;
+    }
+  }
+  const minTop = absorbed.length ? Math.min(...absorbed.map((l) => l.bbox[1])) : cap.bbox[1];
+  const top = topEdge != null ? topEdge : Math.max(topLimit, minTop - 3 * pitch);
+  const bottom = cap.bbox[1] - 1;
+  if (bottom - top < 20) return null;
+
+  let rx0 = x0 - 5;
+  let rx1 = x1 + 5;
+  // 同一竖直带里有没有正文行在图区左右两侧 → 这是「图在正文右侧」的窄图
+  const sideBody = lines.some(
+    (l) =>
+      !island.has(l) &&
+      !capLines.has(l) &&
+      l.bbox[3] > top &&
+      l.bbox[1] < bottom &&
+      (l.x1 <= rx0 + 3 || l.x0 >= rx1 - 3),
+  );
+  let bbox;
+  if (sideBody) {
+    bbox = [rx0, top, rx1, bottom];
+  } else {
+    // 独立图区：占满正文栏。并排的图注按中心线分栏，避免两个图区互相重叠。
+    let left = colX0;
+    let right = colX1;
+    const peers = caps.filter((c) => c !== cap && c.bbox[1] < cap.bbox[3] && c.bbox[3] > cap.bbox[1]);
+    if (peers.length) {
+      const all = [...new Set([cap, ...peers])].sort((a, b) => centerX(a) - centerX(b));
+      const i = all.indexOf(cap);
+      left = i === 0 ? colX0 : (centerX(all[i - 1]) + centerX(cap)) / 2;
+      right = i === all.length - 1 ? colX1 : (centerX(cap) + centerX(all[i + 1])) / 2;
+    }
+    bbox = [left, top, right, bottom];
+  }
+  bbox = [Math.max(0, bbox[0]), Math.max(0, bbox[1]), Math.min(pageW, bbox[2]), Math.min(pageH, bbox[3])];
+  if (bbox[2] - bbox[0] < 40 || bbox[3] - bbox[1] < 25) return null;
+  const capText = cap.text.replace(/\s+/g, '');
+  return { bbox, kind: /^(表|table)/i.test(capText) ? 'table' : 'fig', scan: true };
+}
+
+/** 没有图注的图：被正文隔开的、孤立的一组图内文字。 */
+function looseRegions(ctx, taken) {
+  const { lines, island, capLines, colX0, colX1, pitch, topLimit, bottomLimit, pageW, pageH } = ctx;
+  const loose = lines.filter(
+    (l) => island.has(l) && !capLines.has(l) && !taken.some((r) => lineCenterInside(l, r.bbox)),
+  );
+  if (!loose.length) return [];
+
+  const clusters = [];
+  for (const l of [...loose].sort((a, b) => a.bbox[1] - b.bbox[1])) {
+    let hit = null;
+    for (const c of clusters) {
+      // 扫描页的图/表格行距可能很松（示意图的行间隔能到 40pt），阈值放宽；
+      // 真正的两张图之间通常还隔着正文或大段空白。
+      if (l.bbox[1] - c.bottom <= 48 && l.x0 - c.right <= 36 && c.left - l.x1 <= 36) {
+        hit = c;
+        break;
+      }
+    }
+    if (hit) {
+      hit.lines.push(l);
+      hit.left = Math.min(hit.left, l.x0);
+      hit.right = Math.max(hit.right, l.x1);
+      hit.bottom = Math.max(hit.bottom, l.bbox[3]);
+    } else {
+      clusters.push({ lines: [l], left: l.x0, right: l.x1, top: l.bbox[1], bottom: l.bbox[3] });
+    }
+  }
+  let merged = true;
+  while (merged) {
+    merged = false;
+    for (let i = 0; i < clusters.length && !merged; i++) {
+      for (let j = i + 1; j < clusters.length; j++) {
+        const a = clusters[i];
+        const b = clusters[j];
+        if (b.top - a.bottom <= 48 && b.left - a.right <= 36 && a.left - b.right <= 36) {
+          a.left = Math.min(a.left, b.left);
+          a.right = Math.max(a.right, b.right);
+          a.top = Math.min(a.top, b.top);
+          a.bottom = Math.max(a.bottom, b.bottom);
+          a.lines.push(...b.lines);
+          clusters.splice(j, 1);
+          merged = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const body = lines.filter((l) => !island.has(l) && !capLines.has(l));
+  const out = [];
+  for (const c of clusters) {
+    if (c.right - c.left < 50 && c.bottom - c.top < 30) continue;
+    const abovePool = body.filter((l) => l.bbox[3] <= c.top + 1);
+    const belowPool = body.filter((l) => l.bbox[1] >= c.bottom - 1);
+    const nearestAbove =
+      abovePool.filter((l) => l.x1 > c.left && l.x0 < c.right).sort((a, b) => b.bbox[3] - a.bbox[3])[0] ||
+      abovePool.sort((a, b) => b.bbox[3] - a.bbox[3])[0];
+    const nearestBelow =
+      belowPool.filter((l) => l.x1 > c.left && l.x0 < c.right).sort((a, b) => a.bbox[1] - b.bbox[1])[0] ||
+      belowPool.sort((a, b) => a.bbox[1] - b.bbox[1])[0];
+    const gapAbove = nearestAbove ? c.top - nearestAbove.bbox[3] : Infinity;
+    const gapBelow = nearestBelow ? nearestBelow.bbox[1] - c.bottom : Infinity;
+    if (Math.min(gapAbove, gapBelow) < 0.6 * pitch) continue; // 夹在正常行距里 → 是公式/行内小图
+    const top = nearestAbove ? nearestAbove.bbox[3] + 2 : topLimit;
+    const bottom = nearestBelow ? nearestBelow.bbox[1] - 2 : bottomLimit;
+    if (bottom - top < 25) continue;
+
+    let rx0 = c.left - 6;
+    let rx1 = c.right + 6;
+    const sideBody = body.some(
+      (l) => l.bbox[3] > top && l.bbox[1] < bottom && (l.x1 <= rx0 + 3 || l.x0 >= rx1 - 3),
+    );
+    if (!sideBody) {
+      let left = colX0;
+      let right = colX1;
+      const peers = clusters.filter((o) => o !== c && o.top < c.bottom && o.bottom > c.top);
+      if (peers.length) {
+        const all = [c, ...peers].sort((a, b) => (a.left + a.right) / 2 - (b.left + b.right) / 2);
+        const i = all.indexOf(c);
+        left = i === 0 ? colX0 : (all[i - 1].right + c.left) / 2;
+        right = i === all.length - 1 ? colX1 : (c.right + all[i + 1].left) / 2;
+      }
+      rx0 = left;
+      rx1 = right;
+    }
+    const bbox = [Math.max(0, rx0), Math.max(0, top), Math.min(pageW, rx1), Math.min(pageH, bottom)];
+    if (bbox[2] - bbox[0] < 40 || bbox[3] - bbox[1] < 25) continue;
+    out.push({ bbox, kind: 'fig', scan: true });
+  }
+  return out;
+}
+
+/**
+ * 影印页的图区识别。lines 是同一侧、已去掉页眉页脚的 OCR 行。
+ * 返回 { regions: [{bbox, kind, scan}], captionLines: Set, captions: [...] }。
+ */
+export function scanRegions(lines, o = {}) {
+  const pageW = o.pageW || 0;
+  const pageH = o.pageH || 0;
+  const bodySize = o.bodySize || 10;
+  const topLimit = o.topLimit != null ? o.topLimit : pageH * 0.07;
+  const bottomLimit = o.bottomLimit != null ? o.bottomLimit : pageH * 0.93;
+  if (!lines || !lines.length) return { regions: [], captionLines: new Set(), captions: [] };
+
+  // 正文栏：长行的左右边界。取分位数而不是中位数：段首缩进的行也够长，
+  // 但它们起点比左边距靠右，会把中位数抬起来。
+  const long = lines.filter((l) => l.x1 - l.x0 >= 0.5 * pageW);
+  const pick = (arr, q) => {
+    const a = [...arr].sort((m, n) => m - n);
+    return a.length ? a[Math.min(a.length - 1, Math.floor(a.length * q))] : 0;
+  };
+  let colX0 = long.length ? pick(long.map((l) => l.x0), 0.1) : 0.06 * pageW;
+  let colX1 = long.length ? pick(long.map((l) => l.x1), 0.9) : 0.94 * pageW;
+  if (colX1 - colX0 < 0.35 * pageW) {
+    colX0 = Math.min(...lines.map((l) => l.x0));
+    colX1 = Math.max(...lines.map((l) => l.x1));
+  }
+  colX0 = Math.max(0, colX0);
+  colX1 = Math.min(pageW, colX1);
+
+  const byTop = [...lines].sort((a, b) => a.top - b.top);
+  const d = [];
+  for (let i = 1; i < byTop.length; i++) {
+    const g = byTop[i].top - byTop[i - 1].top;
+    if (g > 3 && g < 40) d.push(g);
+  }
+  const pitch = median(d) || 14;
+
+  // 图内文字：起点明显偏右的行
+  const rightOf = colX0 + 24;
+  const seeds = lines.filter((l) => l.x0 > rightOf);
+  const seedSet = new Set(seeds);
+
+  // 图注可以借上面的标签来确认，所以先算种子、再找图注
+  const { caps, capLines } = findScanCaptions(lines, bodySize, pitch, seedSet, colX0, colX1);
+
+  // 同基线的左邻列（表格第一列、代码行号列）也算图内文字
+  const island = new Set(seeds.filter((l) => !capLines.has(l)));
+  const islandSeeds = [...island];
+  for (const l of lines) {
+    if (capLines.has(l) || island.has(l)) continue;
+    // 从正文左边距起排的行不属于任何表格列
+    if (l.x0 <= colX0 + 8) continue;
+    for (const r of islandSeeds) {
+      if (Math.abs(r.base - l.base) <= 2 && (l.x1 <= r.x0 + 2 || r.x1 <= l.x0 + 2)) {
+        island.add(l);
+        break;
+      }
+    }
+  }
+
+  const ctx = { lines, capLines, island, colX0, colX1, pitch, topLimit, bottomLimit, pageW, pageH };
+  const regions = [];
+  for (const cap of caps) {
+    const r = captionRegion(cap, caps, ctx);
+    if (!r) continue;
+    r._cap = cap;
+    const ra = width(r.bbox) * height(r.bbox);
+    const hit = regions.find((x) => {
+      const ix = overlapX(x.bbox[0], x.bbox[2], r.bbox[0], r.bbox[2]);
+      const iy = Math.max(0, Math.min(x.bbox[3], r.bbox[3]) - Math.max(x.bbox[1], r.bbox[1]));
+      return ix * iy > 0.5 * Math.min(ra, width(x.bbox) * height(x.bbox));
+    });
+    if (!hit) {
+      regions.push(r);
+      continue;
+    }
+    // 同一个图区被两个「图注」认领：正文里「图4-2还给出了…」这种引用也会
+    // 被当成图注，它认出来的图区会把真正的图注挤掉。图注落在图区里、
+    // 或者离图区更远的那个多半是正文引用，丢掉它的图区。
+    const score = (x) => (x._cap.bbox[1] < x.bbox[3] - 2 ? 1e6 : Math.max(0, x._cap.bbox[1] - x.bbox[3]));
+    if (score(r) < score(hit) - 2) Object.assign(hit, r);
+  }
+  for (const r of looseRegions(ctx, regions)) {
+    const dup = regions.some((x) => {
+      const ix = overlapX(x.bbox[0], x.bbox[2], r.bbox[0], r.bbox[2]);
+      const iy = Math.max(0, Math.min(x.bbox[3], r.bbox[3]) - Math.max(x.bbox[1], r.bbox[1]));
+      return ix * iy > 0.15 * (r.bbox[2] - r.bbox[0]) * (r.bbox[3] - r.bbox[1]);
+    });
+    if (!dup) regions.push(r);
+  }
+  // 只有真正框出图区的图注才算数：正文里的「图4-2给出了…」没有对应图区，
+  // 不能当成 caption 块渲染。
+  const trusted = new Set();
+  for (const r of regions) if (r._cap) for (const l of r._cap.lines) trusted.add(l);
+  return { regions, captionLines: trusted, captions: caps };
 }
 
 // ---------------------------------------------------------------- 主流程
@@ -705,7 +1182,20 @@ export async function convertPdf(pdfDoc, env = {}) {
       pageLines(page, pageH, mid, fontCache),
       OPS ? pageGraphics(page, pageH, OPS) : Promise.resolve({ imgs: [], paths: [] }),
     ]);
-    pages.push({ pageNo: i, page, pageW: layout.pageW, pageH, lines, gfx });
+    // 整页就是一张扫描图 → 影印版。它的文字层（如果有）是 OCR 出来的，
+    // 字体、字号、基线都带抖，后面要走专用版面逻辑。
+    const scan = gfx.imgs.some((r) => width(r) >= 0.9 * layout.pageW && height(r) >= 0.85 * pageH);
+    if (scan) {
+      for (const side of ['L', 'R']) {
+        for (const ln of lines[side]) ln.text = cleanOcrText(ln.text);
+        // 只剩标点的短行是 OCR 把表格竖线/边框读成了文字（「—」「___」「|」），
+        // 留在正文里会变成莫名其妙的段落，还会把假图区喂给 looseRegions
+        lines[side] = lines[side].filter(
+          (ln) => ln.text && (ln.text.length > 6 || /[\p{L}\p{N}]/u.test(ln.text)),
+        );
+      }
+    }
+    pages.push({ pageNo: i, page, pageW: layout.pageW, pageH, lines, gfx, scan });
     prog(i, n * 2, 'text');
   }
 
@@ -737,7 +1227,7 @@ export async function convertPdf(pdfDoc, env = {}) {
 
   // ---- pass 2: 逐页生成块
   const blocks = [];
-  const stats = { pages: n, dual: mid != null, mid, bodySize, paras: 0, paired: 0, missing: 0, figs: 0, tables: 0, boxes: 0 };
+  const stats = { pages: n, dual: mid != null, mid, bodySize, scan: pages.filter((p) => p.scan).length, paras: 0, paired: 0, missing: 0, figs: 0, tables: 0, boxes: 0 };
 
   for (let pi = 0; pi < pages.length; pi++) {
     const P = pages[pi];
@@ -752,7 +1242,14 @@ export async function convertPdf(pdfDoc, env = {}) {
     const colL = col.L || [0, P.pageW];
 
     // --- 图区 / 表区
-    const imgs = P.gfx.imgs.filter((r) => width(r) >= CFG.minImgW && height(r) >= CFG.minImgH);
+    // 扫描页的整页底图不是插图，别把它当一个覆盖全页的图区（那会把整页文字都吞掉）；
+    // 扫描页的插图稍后由 OCR 文字层的版面分析重新框出来。
+    const imgs = P.gfx.imgs.filter(
+      (r) =>
+        width(r) >= CFG.minImgW &&
+        height(r) >= CFG.minImgH &&
+        !(P.scan && width(r) >= 0.8 * P.pageW && height(r) >= 0.8 * P.pageH),
+    );
     const figs = groupRects(imgs);
     const tbls = OPS ? tableRegions(P.gfx.paths, colL[0], colL[1]) : [];
 
@@ -775,6 +1272,30 @@ export async function convertPdf(pdfDoc, env = {}) {
         if (regions.some((r) => overlaps(r.bbox, g.bbox, 2))) continue;
         regions.push({ bbox: g.bbox, kind: 'formula', ghost: true });
       }
+    }
+
+    // --- 影印版：整页扫描图里没有矢量图形，图区只能从 OCR 文字层反推
+    const scanSides = {};
+    if (P.scan) {
+      const topLimit = Math.max(0, P.pageH * 0.07);
+      for (const side of ['L', 'R']) {
+        if (!body[side].length) continue;
+        const sr = (scanSides[side] = scanRegions(body[side], { pageW: P.pageW, pageH: P.pageH, bodySize, topLimit }));
+        for (const g of sr.regions) {
+          // 只按面积判重：图注上方的公式区/前一张图可能和这个图区只差几 pt，
+          // 带 4pt 容差的包围盒相交会把整张图误判成重复而丢掉。
+          const ga = width(g.bbox) * height(g.bbox);
+          const dup = regions.some((r) => {
+            const ix = overlapX(r.bbox[0], r.bbox[2], g.bbox[0], g.bbox[2]);
+            const iy = Math.max(0, Math.min(r.bbox[3], g.bbox[3]) - Math.max(r.bbox[1], g.bbox[1]));
+            return ix * iy > 0.3 * Math.min(ga, width(r.bbox) * height(r.bbox));
+          });
+          if (!dup) regions.push(g);
+        }
+      }
+      // 整页没有文字层（纯影印、或者 OCR 一个字都没认出来）：至少把整页
+      // 裁成一张图，否则这一页在书里会凭空消失。
+      if (!body.L.length && !body.R.length && !regions.length) regions.push({ bbox: [0, 0, P.pageW, P.pageH], kind: 'fig' });
     }
 
     // 同类区域高度重叠的只留一个
@@ -800,7 +1321,8 @@ export async function convertPdf(pdfDoc, env = {}) {
       const inB = r.inLines.map((l) => l.bbox);
       const cover = inB.length ? (width(inB.reduce(union)) * height(inB.reduce(union))) / (width(r.bbox) * height(r.bbox)) : 0;
       const c = col[r.side] || colL;
-      if (r.kind === 'fig' && r.inLines.length >= CFG.boxMinLines && cover >= CFG.boxCover && width(r.bbox) >= 0.85 * (c[1] - c[0])) {
+      // 影印页的图区是按图注反推出来的，里面的文字本来就要走裁剪，不能当「提示框」转回正文
+      if (!r.scan && r.kind === 'fig' && r.inLines.length >= CFG.boxMinLines && cover >= CFG.boxCover && width(r.bbox) >= 0.85 * (c[1] - c[0])) {
         r.kind = 'box';
         stats.boxList = stats.boxList || [];
         stats.boxList.push({ page: P.pageNo, bbox: r.bbox.map((v) => Math.round(v)), cover: +cover.toFixed(2), lines: r.inLines.length, text: r.inLines.map((l) => l.text).join(' ').slice(0, 60) });
@@ -848,14 +1370,103 @@ export async function convertPdf(pdfDoc, env = {}) {
       R: buildParagraphs(textLines.R, col.R),
     };
 
+    // 影印页的编号标题有时会被 OCR 的基线/字号抖动并进相邻段落：
+    // 把段落里每条像编号标题的行单独拆出来。
+    if (P.scan) {
+      const isHeadLine = (l) => {
+        const t = squeeze(l.text);
+        const m = SEC_HEAD.exec(t);
+        return !!(m && m[2].trim().length >= 2 && l.size >= bodySize * 1.02 && t.length <= 60 && !/[，。；：]/.test(t));
+      };
+      for (const side of ['L', 'R']) {
+        const out = [];
+        for (const p of paras[side]) {
+          if (!p.lines.some(isHeadLine)) {
+            out.push(p);
+            continue;
+          }
+          let buf = [];
+          for (const l of p.lines) {
+            if (isHeadLine(l)) {
+              if (buf.length) out.push(reflowPara(p, buf));
+              out.push(reflowPara(p, [l]));
+              buf = [];
+            } else buf.push(l);
+          }
+          if (buf.length) out.push(reflowPara(p, buf));
+        }
+        paras[side] = out;
+      }
+    }
+
     // --- 段落分类
     for (const side of ['L', 'R']) {
       for (const p of paras[side]) {
-        if (p.size >= bodySize * 1.18) p.type = 'h';
-        else if (CAPTION.test(p.text) && p.nLines <= 3) p.type = 'caption';
-        else if (p.size <= bodySize * 0.92 && p.top > P.pageH * 0.62) p.type = 'note';
-        else if (p.bullet) p.type = 'li';
-        else p.type = 'p';
+        if (P.scan) {
+          // OCR 的字号估计跟着字框抖，不能照搬按字号认标题那套。
+          // 编号小节名最稳：比正文略大、短、不带句读；正文里的「4.5.5节中提到…」
+          // 虽然也以编号开头，但字号是正文大小，还带逗号/冒号。
+          const sec = SEC_HEAD.exec(p.text);
+          if (
+            sec &&
+            sec[2].trim().length >= 2 &&
+            p.size >= bodySize * 1.02 &&
+            p.nLines <= 2 &&
+            p.text.length <= 80 &&
+            !/[，。；：]/.test(p.text)
+          )
+            p.type = 'h';
+          else if (
+            p.size >= bodySize * 2.2 &&
+            p.nLines <= 2 &&
+            p.text.length >= 4 &&
+            p.text.length <= 60 &&
+            /[\p{L}\p{N}]/u.test(p.text)
+          )
+            p.type = 'h';
+          else if (
+            CAPTION.test(p.text) &&
+            p.size <= bodySize * 1.02 &&
+            p.nLines <= 8 &&
+            scanSides[side] &&
+            scanSides[side].captionLines.has(p.lines[0])
+          )
+            p.type = 'caption';
+          else if (p.bullet) p.type = 'li';
+          else p.type = 'p';
+        } else {
+          if (p.size >= bodySize * 1.18) p.type = 'h';
+          else if (CAPTION.test(p.text) && p.nLines <= 3) p.type = 'caption';
+          else if (p.size <= bodySize * 0.92 && p.top > P.pageH * 0.62) p.type = 'note';
+          else if (p.bullet) p.type = 'li';
+          else p.type = 'p';
+        }
+      }
+    }
+
+    // --- 影印页图注续行：scanRegions 已经把图注的各行认出来了，
+    // 用行对象把「整段都落在图注块里」的续行段落并回图注。
+    // 比按字号/间距猜更准，也不会把图注下面的正文吸进来。
+    if (P.scan) {
+      for (const side of ['L', 'R']) {
+        const sr = scanSides[side];
+        if (!sr) continue;
+        for (const cap of sr.captions) {
+          const set = new Set(cap.lines);
+          const host = paras[side].find((p) => p.type === 'caption' && p.lines.some((l) => set.has(l)));
+          if (!host) continue;
+          for (const p of paras[side]) {
+            if (p === host || p.absorbed) continue;
+            if (!p.lines.length || !p.lines.every((l) => set.has(l))) continue;
+            host.lines.push(...p.lines);
+            host.bbox = union(host.bbox, p.bbox);
+            host.bottom = Math.max(host.bottom, p.bottom);
+            host.text = squeeze(host.lines.map((l) => l.text).join(' '));
+            host.nLines = host.lines.length;
+            p.absorbed = true;
+          }
+        }
+        paras[side] = paras[side].filter((p) => !p.absorbed);
       }
     }
 
@@ -886,8 +1497,27 @@ export async function convertPdf(pdfDoc, env = {}) {
       for (const p of paras[side]) {
         const a = out[out.length - 1];
         const near = a && p.top - a.bottom <= 3 * (a.pitch || 14);
+        // 只有「紧接着的前一段、而且横向对得上」的碎片才接回去。
+        // 否则图侧边的短标签会被拼进左边正文，或者上一行会被并到下一段图注里。
+        const ox = a ? overlapX(a.bbox[0], a.bbox[2], p.bbox[0], p.bbox[2]) : 0;
+        const minW = a ? Math.max(1, Math.min(width(a.bbox), width(p.bbox))) : 1;
         const dangling = /^[^A-Z\u4e00-\u9fff]/.test(p.text) || !/[.?!:;。？！：；"'”)\]]$/.test(a ? a.text : '');
-        if (a && near && dangling && !p.bullet && p.type !== 'h' && p.type !== 'caption' && a.type !== 'h' && p.nLines <= 2) {
+        if (
+          a &&
+          near &&
+          p.top >= a.bottom - 2 &&
+          ox >= 0.3 * minW &&
+          dangling &&
+          // 图注/旁注的字号明显比正文小，不能因为上下相邻就把它们的续行并进正文
+          a.size >= bodySize * 0.9 &&
+          p.size >= bodySize * 0.9 &&
+          !p.bullet &&
+          p.type !== 'h' &&
+          p.type !== 'caption' &&
+          a.type !== 'h' &&
+          a.type !== 'caption' &&
+          p.nLines <= 2
+        ) {
           a.lines.push(...p.lines);
           a.text = squeeze(a.lines.map((l) => l.text).join(' '));
           a.bbox = union(a.bbox, p.bbox);
@@ -1033,14 +1663,20 @@ export async function convertPdf(pdfDoc, env = {}) {
     for (const it of pageItems) {
       if (it.type !== 'fig' && it.type !== 'table') continue;
       let cap = null;
-      let bestD = Infinity;
+      let best = Infinity;
       for (const o of pageItems) {
         if (o.type !== 'caption' || o.consumed) continue;
         const below = o.bbox[1] >= it.bbox[3] - 6 ? o.bbox[1] - it.bbox[3] : Infinity;
         const above = o.bbox[3] <= it.bbox[1] + 6 ? it.bbox[1] - o.bbox[3] : Infinity;
         const d = Math.min(below, above);
-        if (d < bestD && d < 130) {
-          bestD = d;
+        if (d >= 130) continue;
+        // 必须横向压得住：并排的两张图，距离近不代表是它的图注
+        const ov = Math.max(0, Math.min(o.bbox[2], it.bbox[2]) - Math.max(o.bbox[0], it.bbox[0]));
+        const ratio = ov / Math.max(1, Math.min(o.bbox[2] - o.bbox[0], it.bbox[2] - it.bbox[0]));
+        if (ratio < 0.12) continue;
+        const score = d + (1 - ratio) * 60;
+        if (score < best) {
+          best = score;
           cap = o;
         }
       }
@@ -1100,6 +1736,33 @@ export async function convertPdf(pdfDoc, env = {}) {
     if (hs.length >= 2) {
       const max = Math.max(...hs.map((b) => b.size));
       for (const b of hs) if (b.size >= max - 0.6) b.level = 1;
+    }
+  }
+  // 影印件的字号抖动太大，按字号分出来的「章」会把大半小节都提成章。
+  // 用编号深度兜底：最浅的一级（如 4.1）当章，4.1.1 当节。
+  const scanBook = pages.filter((p) => p.scan).length * 2 >= pages.length;
+  if (scanBook) {
+    const depthOf = (b) => {
+      const t = squeeze((b.en || b.zh || '').trim());
+      if (/^(第\s*\d+\s*章|chapter\s+[ivxlcdm\d]+)/i.test(t)) return 0;
+      const m = /^(\d+(?:\.\d+)*)(?![\d.])/.exec(t);
+      return m ? m[1].split('.').length : 0;
+    };
+    const hs = blocks.filter((b) => b.type === 'h');
+    const isChapter = (b) => /^(第\s*\d+\s*章|chapter\s+[ivxlcdm\d]+)/i.test(squeeze((b.en || b.zh || '').trim()));
+    const hasChapter = hs.some(isChapter);
+    const ds = hs.map(depthOf).filter((d) => d > 0);
+    const minD = ds.length ? Math.min(...ds) : 0;
+    if (minD > 0) {
+      const base = hasChapter ? 1 : minD;
+      for (const b of hs) {
+        if (isChapter(b)) b.level = 1;
+        else {
+          const d = depthOf(b);
+          if (d > 0) b.level = Math.min(3, 1 + d - base);
+          else b.level = Math.max(2, Math.min(3, b.level || 2));
+        }
+      }
     }
   }
 
